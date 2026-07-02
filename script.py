@@ -67,8 +67,13 @@ def output_stem(base: str) -> str:
             suffix = f"from_{start_client}"
     if not suffix:
         start_index = setting("HIRASMUS_START_INDEX", "start-index")
+        end_index = setting("HIRASMUS_END_INDEX", "end-index")
         if start_index:
             suffix = f"from_index_{start_index}"
+            if end_index:
+                suffix += f"_to_index_{end_index}"
+        elif end_index:
+            suffix = f"through_index_{end_index}"
     if not suffix:
         return base
     safe_suffix = re.sub(r"[^A-Za-z0-9_.-]+", "_", suffix).strip("_")
@@ -1231,6 +1236,18 @@ def normalize_name(value: Any) -> str:
 def apply_start_client_filter(clients: list[dict[str, Any]]) -> list[dict[str, Any]]:
     start_client = setting("HIRASMUS_START_CLIENT", "start-client")
     start_index_raw = setting("HIRASMUS_START_INDEX", "start-index")
+    end_index_raw = setting("HIRASMUS_END_INDEX", "end-index")
+    end_index = len(clients)
+    if end_index_raw:
+        try:
+            end_index = int(end_index_raw)
+        except ValueError as e:
+            raise RuntimeError(f"HIRASMUS_END_INDEX must be a number, got {end_index_raw!r}") from e
+        if end_index < 1 or end_index > len(clients):
+            raise RuntimeError(
+                f"HIRASMUS_END_INDEX={end_index} is outside the active client range 1-{len(clients)}."
+            )
+
     if start_index_raw:
         try:
             start_index = int(start_index_raw)
@@ -1240,11 +1257,15 @@ def apply_start_client_filter(clients: list[dict[str, Any]]) -> list[dict[str, A
             raise RuntimeError(
                 f"HIRASMUS_START_INDEX={start_index} is outside the active client range 1-{len(clients)}."
             )
-        remaining = clients[start_index - 1:]
+        if start_index > end_index:
+            raise RuntimeError(
+                f"HIRASMUS_START_INDEX={start_index} cannot be greater than HIRASMUS_END_INDEX={end_index}."
+            )
+        remaining = clients[start_index - 1:end_index]
         client_name = remaining[0].get("clientName") or remaining[0].get("name") or remaining[0].get("id") or ""
         print(
-            f"Resume mode: starting at active client index {start_index}: '{client_name}' "
-            f"({len(remaining)} clients remaining; skipped {start_index - 1})."
+            f"Client range: active client indices {start_index}-{end_index}, "
+            f"starting with '{client_name}' ({len(remaining)} clients)."
         )
         debug_event(
             "resume_start_index_found",
@@ -1256,7 +1277,7 @@ def apply_start_client_filter(clients: list[dict[str, Any]]) -> list[dict[str, A
         return remaining
 
     if not start_client:
-        return clients
+        return clients[:end_index]
 
     wanted = normalize_name(start_client)
     for index, client in enumerate(clients):
@@ -1264,7 +1285,7 @@ def apply_start_client_filter(clients: list[dict[str, Any]]) -> list[dict[str, A
         normalized_client_name = normalize_name(client_name)
         if normalized_client_name == wanted or wanted in normalized_client_name:
             skipped = index
-            remaining = clients[index:]
+            remaining = clients[index:end_index]
             print(
                 f"Resume mode: starting at '{client_name}' "
                 f"({len(remaining)} clients remaining; skipped {skipped})."
@@ -1564,6 +1585,7 @@ def main() -> None:
     print(f"Debug log: {DEBUG_LOG.resolve()}")
     print(f"HIRASMUS_START_CLIENT={setting('HIRASMUS_START_CLIENT', 'start-client')!r}")
     print(f"HIRASMUS_START_INDEX={setting('HIRASMUS_START_INDEX', 'start-index')!r}")
+    print(f"HIRASMUS_END_INDEX={setting('HIRASMUS_END_INDEX', 'end-index')!r}")
 
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=False)
