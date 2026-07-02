@@ -1178,6 +1178,7 @@ def extract_for_client(
                 )
 
         record = {
+            "scraped_date": dt.date.today().isoformat(),
             "client_id": client_id,
             "client_name": client_name,
             "folder_path": folder_paths.get(program.get("id"), ""),
@@ -1339,6 +1340,7 @@ def target_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             label = target.get("target_label") or controls.get("Target label...") or controls.get("Target label") or ""
             row = {
                 "source": "target_row",
+                "scraped_date": record.get("scraped_date", ""),
                 "client_name": record["client_name"],
                 "client_id": record["client_id"],
                 "folder_path": record["folder_path"],
@@ -1383,6 +1385,7 @@ def target_data_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             average_row = data.get("average_row")
 
             base = {
+                "scraped_date": record.get("scraped_date", ""),
                 "client_name": record["client_name"],
                 "client_id": record["client_id"],
                 "program_id": program_id,
@@ -1438,6 +1441,7 @@ def flat_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         state_detail = (record.get("detail") or {}).get("state_detail") or {}
 
         rows.append({
+            "scraped_date": record.get("scraped_date", ""),
             "client_name": record["client_name"],
             "client_id": record["client_id"],
             "folder_path": record["folder_path"],
