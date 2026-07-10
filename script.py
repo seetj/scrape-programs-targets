@@ -1,13 +1,15 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """
 Hi Rasmus - Full Program Scraper
 
 Scrapes active clients, their programs, and the editable program detail tabs:
 Treatment, Instructions, Targets, and Data Recording.
 
-Credentials are read from environment variables by default:
+Credentials are read from .env first, then environment variables / prompt fallback:
   HIRASMUS_EMAIL
   HIRASMUS_PASSWORD
+
+.env lives next to this script and should not be committed.
 
 Install:
   pip install playwright openpyxl
@@ -42,6 +44,23 @@ BASE_URL = "https://app.hirasmus.com"
 SCRIPT_DIR = Path(__file__).resolve().parent
 OUTPUT_DIR = SCRIPT_DIR
 EXCEL_OUTPUT_DIR = SCRIPT_DIR / "output_files"
+ENV_PATH = SCRIPT_DIR / ".env"
+
+def load_env_file(path: Path = ENV_PATH) -> None:
+    if not path.exists():
+        return
+    for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+load_env_file()
 
 
 def cli_option(name: str) -> str:
@@ -84,11 +103,17 @@ OUTPUT_BASE = output_stem("hirasmus_full_programs")
 OUTPUT_TARGETS_BASE = output_stem("hirasmus_targets")
 OUTPUT_JSON = OUTPUT_DIR / f"{OUTPUT_BASE}.json"
 OUTPUT_CSV = OUTPUT_DIR / f"{OUTPUT_BASE}_flat.csv"
+OUTPUT_TARGET_SETTINGS_BASE = output_stem("hirasmus_target_settings")
+OUTPUT_TARGET_SETTINGS_CSV = OUTPUT_DIR / f"{OUTPUT_TARGET_SETTINGS_BASE}_flat.csv"
+
+
+OUTPUT_TARGETS_JSON = OUTPUT_DIR / f"{OUTPUT_TARGETS_BASE}.json"
 OUTPUT_TARGETS_CSV = OUTPUT_DIR / f"{OUTPUT_TARGETS_BASE}_flat.csv"
 OUTPUT_TARGET_DATA_CSV = OUTPUT_DIR / f"{OUTPUT_TARGETS_BASE}_data_flat.csv"
 OUTPUT_XLSX = EXCEL_OUTPUT_DIR / f"{OUTPUT_BASE}.xlsx"
 DEBUG_LOG = OUTPUT_DIR / f"{OUTPUT_BASE}_debug.jsonl"
 DEBUG_SCREENSHOT_DIR = OUTPUT_DIR / "debug_screenshots"
+
 
 TAB_NAMES = ["Treatment", "Instructions", "Targets", "Data Recording"]
 
@@ -320,6 +345,81 @@ JS_SCRAPE_TARGET_SETTINGS = """
 """
 
 
+JS_SCRAPE_CUSTOMIZE_WORKFLOW = """
+() => {
+  function stripIcons(el) {
+    const clone = el.cloneNode(true);
+    clone.querySelectorAll('i.material-icons, .q-icon').forEach(n => n.remove());
+    return clone.textContent.replace(/\s+/g, ' ').trim();
+  }
+  function fieldLabel(input) {
+    const aria = input.getAttribute('aria-label');
+    if (aria && aria.trim()) return aria.trim();
+    const row = input.closest('.row') || input.parentElement;
+    if (!row) return null;
+    const clone = row.cloneNode(true);
+    clone.querySelectorAll('input, textarea, select, i.material-icons, .q-icon').forEach(n => n.remove());
+    const text = clone.textContent.replace(/\s+/g, ' ').trim();
+    return text || null;
+  }
+
+  const dialog = [...document.querySelectorAll('.q-dialog')].find(d => d.textContent.includes('Customize workflow'));
+  if (!dialog) return { error: 'Customize workflow dialog not found' };
+
+  const cards = [...dialog.querySelectorAll('.q-card.q-card--bordered.q-card--flat.no-shadow')];
+
+  const stages = cards.map(card => {
+    const chips = [...card.querySelectorAll('.q-chip')].map(c => stripIcons(c));
+
+    const fields = [...card.querySelectorAll('input, textarea, select')]
+      .filter(el => el.type !== 'checkbox')
+      .map(el => ({ label: fieldLabel(el), value: el.value ?? null }));
+
+    const checkboxes = [...card.querySelectorAll('.q-checkbox')].map(cb => ({
+      label: stripIcons(cb),
+      checked: cb.getAttribute('aria-checked') === 'true',
+    }));
+
+    return {
+      stages: chips,
+      fields,
+      checkboxes,
+      raw_text: stripIcons(card),
+    };
+  });
+
+  return { found: true, stages };
+}
+"""
+
+
+JS_SCRAPE_ABC_GROUPS = """
+() => {
+  const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  const visible = (el) => {
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+  };
+  const groupTitleInputs = [...document.querySelectorAll('input')]
+    .filter(visible)
+    .filter((el) => (el.getAttribute('aria-label') || '').toLowerCase() === 'group title'
+      || clean(el.closest('.q-field')?.querySelector('label')?.textContent) === 'Group title');
+  return groupTitleInputs.map((input, index) => {
+    const container = input.closest('[class*="q-card"], [class*="group"]') || input.closest('div');
+    let itemNames = [];
+    if (container) {
+      itemNames = [...container.querySelectorAll('input')]
+        .filter(visible)
+        .filter((el) => el !== input)
+        .map((el) => el.value || '')
+        .filter(Boolean);
+    }
+    return { sort_order: index, title: input.value || '', items: itemNames };
+  });
+}
+"""
+
 JS_SCRAPE_CURRENT_PROGRAM_STATE = """
 (programId) => {
   const allEls = document.querySelectorAll('*');
@@ -394,17 +494,30 @@ JS_SCRAPE_CURRENT_PROGRAM_STATE = """
 }
 """
 
-
 JS_VISIBLE_TARGET_ROWS = """
 () => {
   const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+  const stripIcons = (s) => clean(clean(s).replace(/arrow_drop_down|keyboard_arrow_down|assignment|track_changes|event|more_horiz|drag_indicator|content_paste|settings|tune/g, ' '));
   const visible = (el) => {
     const r = el.getBoundingClientRect();
     const st = getComputedStyle(el);
     return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
   };
-  const cards = [...document.querySelectorAll('[data-draggable="true"]')]
-    .filter((card) => visible(card) && card.querySelector('[data-e2e="input-title-target"]'));
+  const titleEls = [...document.querySelectorAll('[data-e2e="input-title-target"], input[placeholder="Target label..."]')]
+    .filter((el) => visible(el));
+  const seenCards = new Set();
+  const cards = titleEls.map((el) => (
+    el.closest('[data-draggable="true"]') ||
+    el.closest('[role="listitem"]') ||
+    el.closest('.q-item') ||
+    el.closest('.q-card') ||
+    el.closest('.row') ||
+    el.parentElement
+  )).filter((card) => {
+    if (!card || !visible(card) || seenCards.has(card)) return false;
+    seenCards.add(card);
+    return true;
+  });
   return cards.map((card, index) => {
     const labelInput = card.querySelector('[data-e2e="input-title-target"], input[placeholder="Target label..."]');
     const typeButton = card.querySelector('[data-e2e="dropdown-target-type"]');
@@ -415,22 +528,59 @@ JS_VISIBLE_TARGET_ROWS = """
       index,
       label: labelInput ? (labelInput.value || clean(labelInput.textContent)) : '',
       date: dateMatch ? dateMatch[0] : '',
-      target_type: typeButton ? clean(typeButton.textContent).replace(/target\\s*/i, '').trim() : '',
-      status: statusButton ? clean(statusButton.textContent) : '',
+      target_type: typeButton ? stripIcons(typeButton.textContent).replace(/target\\s*/i, '').trim() : '',
+      status: statusButton ? stripIcons(statusButton.textContent) : '',
       text_preview: text.slice(0, 240),
     };
   });
 }
 """
 
+JS_RESOLVE_WORKFLOW_AND_PROMPT_TEMPLATE = """
+(payload) => {
+  const { workflowId, promptLevelTemplateId } = payload;
+  const allEls = document.querySelectorAll('*');
+  let vueEl = null;
+  for (const el of allEls) { if (Object.keys(el).includes('__vue_app__')) { vueEl = el; break; } }
+  if (!vueEl) return { error: 'Vue app root not found' };
+  const pinia = vueEl.__vue_app__.config.globalProperties.$pinia;
+  const state = pinia.state.value;
+  const asArray = (v) => Array.isArray(v) ? v : (v && typeof v === 'object' ? Object.values(v) : []);
+  const workflows = asArray(state.workflows && state.workflows.workflows);
+  const templates = asArray(state.promptLevels && state.promptLevels.promptLevelTemplates);
+  const workflow = workflowId ? workflows.find((w) => w.id === workflowId) : null;
+  const template = promptLevelTemplateId ? templates.find((t) => t.id === promptLevelTemplateId) : null;
+  return {
+    workflow: workflow ? {
+      id: workflow.id,
+      name: workflow.workflowName,
+      statuses: workflow.statuses,
+    } : null,
+    prompt_level_template: template ? {
+      id: template.id,
+      name: template.templateName,
+      outcome_measurement: template.outcomeMeasurement,
+      fading_strategy: template.fadingStrategy,
+      is_default: template.isDefault,
+      prompt_levels: template.promptLevels,
+    } : null,
+  };
+}
+"""
+
 JS_SCRAPE_TARGET_DATA_TABLE = """
 () => {
-  const iconWords = /\\b(arrow_upward|arrow_downward|arrow_drop_down|arrow_drop_up|sort|expand_more|expand_less|unfold_more)\\b/g;
-  const clean = (s) => (s || '').replace(/\\s+/g, ' ').replace(iconWords, '').trim();
+  const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
   const visible = (el) => {
     const r = el.getBoundingClientRect();
     const st = getComputedStyle(el);
     return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+  };
+  const cellText = (cell) => {
+    const clone = cell.cloneNode(true);
+    clone.querySelectorAll('i.material-icons, .q-icon').forEach((n) => n.remove());
+    clone.querySelectorAll('.text-caption').forEach((n) => n.remove());
+    return clean(clone.textContent);
   };
   const tables = [...document.querySelectorAll('table')].filter(visible);
   if (!tables.length) return { headers: [], rows: [], average_row: null, pagination: '' };
@@ -438,13 +588,14 @@ JS_SCRAPE_TARGET_DATA_TABLE = """
   const allRows = [...table.querySelectorAll('tr')].filter(visible);
   const headerRow = allRows[0];
   const headers = headerRow
-    ? [...headerRow.querySelectorAll('th, td')].map((el) => clean(el.textContent))
+    ? [...headerRow.querySelectorAll('th, td')].map(cellText)
     : [];
   let average_row = null;
   const dataRows = [];
   for (let i = 1; i < allRows.length; i++) {
-    const cells = [...allRows[i].querySelectorAll('td, th')].map((el) => clean(el.textContent));
-    const rowText = cells.join(' ').toLowerCase();
+    const rawCells = [...allRows[i].querySelectorAll('td, th')];
+    const rowText = clean(rawCells.map((c) => c.textContent).join(' ')).toLowerCase();
+    const cells = rawCells.map(cellText);
     if (rowText.includes('average')) {
       average_row = cells;
     } else if (cells.some((c) => c)) {
@@ -755,12 +906,49 @@ def get_all_clients(page: Page) -> list[dict[str, Any]]:
 
 
 def click_tab(page: Page, tab_name: str) -> bool:
-    try:
-        page.get_by_role("tab", name=tab_name, exact=True).click(timeout=5000)
+    """Click a Quasar tab reliably, even after dialogs/editors leave focus in an odd state."""
+    for attempt in range(3):
+        try:
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(150)
+        except Exception:
+            pass
+        locators = [
+            page.get_by_role("tab", name=tab_name, exact=True),
+            page.locator(".q-tab").filter(has_text=re.compile(rf"^\s*{re.escape(tab_name)}\s*$", re.I)),
+            page.locator("[role='tab']").filter(has_text=re.compile(rf"^\s*{re.escape(tab_name)}\s*$", re.I)),
+            page.get_by_text(tab_name, exact=True),
+        ]
+        for locator in locators:
+            try:
+                candidate = locator.first
+                candidate.wait_for(state="visible", timeout=2500)
+                candidate.scroll_into_view_if_needed(timeout=2500)
+                candidate.click(timeout=2500, force=attempt > 0)
+                page.wait_for_timeout(700)
+                return True
+            except Exception:
+                continue
+        try:
+            clicked = page.evaluate(
+                """(tabName) => {
+                    const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
+                    const tabs = [...document.querySelectorAll('[role="tab"], .q-tab')];
+                    const tab = tabs.find(el => clean(el.textContent) === tabName);
+                    if (!tab) return false;
+                    tab.click();
+                    return true;
+                }""",
+                tab_name,
+            )
+            if clicked:
+                page.wait_for_timeout(700)
+                return True
+        except Exception:
+            pass
         page.wait_for_timeout(500)
-        return True
-    except Exception:
-        return False
+    debug_event("tab_click_failed", tab=tab_name, url=page.url, screenshot=debug_screenshot(page, f"tab_{tab_name}_click_failed"))
+    return False
 
 
 def target_settings_visible(page: Page) -> bool:
@@ -768,6 +956,108 @@ def target_settings_visible(page: Page) -> bool:
         return page.get_by_text("Target-specific settings", exact=False).is_visible(timeout=1000)
     except Exception:
         return False
+
+
+
+def close_modal_without_saving(page: Page) -> None:
+    try:
+        page.get_by_role("button", name="Cancel", exact=True).click(timeout=1500)
+        return
+    except Exception:
+        pass
+    try:
+        page.keyboard.press("Escape")
+    except Exception:
+        pass
+
+def scrape_instructions_from_state(program: dict[str, Any]) -> dict[str, Any]:
+    """Instructions live directly on the program's Pinia record - no DOM click needed."""
+    return {
+        "ALL": {"html": program.get("instructions") or ""},
+        "PROFESSIONALS": {"html": program.get("therapistInstructions") or ""},
+    }
+
+def resolve_workflow_and_prompt_template(
+    page: Page, workflow_id: str | None, prompt_level_template_id: str | None
+) -> dict[str, Any]:
+    """Resolve program/target-level workflow + prompt-level-template IDs to their full,
+    already-loaded config in Pinia state. Confirmed both stores are fully populated on load;
+    no tune-icon/modal click required."""
+    if not workflow_id and not prompt_level_template_id:
+        return {"workflow": None, "prompt_level_template": None}
+    try:
+        return page.evaluate(
+            JS_RESOLVE_WORKFLOW_AND_PROMPT_TEMPLATE,
+            {"workflowId": workflow_id, "promptLevelTemplateId": prompt_level_template_id},
+        )
+    except Exception as e:
+        debug_event("resolve_workflow_prompt_error", error=str(e))
+        return {"workflow": None, "prompt_level_template": None, "error": str(e)}
+
+def scrape_abc_groups(page: Page, program_id: str) -> list[dict[str, Any]]:
+    if not click_tab(page, "Targets"):
+        return []
+    try:
+        return page.evaluate(JS_SCRAPE_ABC_GROUPS)
+    except Exception as e:
+        debug_event("abc_groups_scrape_error", program_id=program_id, error=str(e))
+        return []
+
+
+
+
+def scrape_customize_workflow(page: Page, program_id: str, target_index: int) -> dict[str, Any]:
+    """Open the Mastery Workflow tune dialog, scrape stage settings, and close without saving."""
+    result: dict[str, Any] = {"found": False, "stages": []}
+    try:
+        mastery_field = page.locator("label.q-field", has_text="Mastery Workflow").first
+        tune_button = mastery_field.locator("button").filter(has_text="tune").first
+        if tune_button.count() < 1:
+            tune_button = mastery_field.locator("button:has(i.material-icons)").filter(has_text="tune").first
+        tune_button.click(timeout=5000)
+        page.wait_for_selector("text=Customize workflow", state="visible", timeout=5000)
+        page.wait_for_timeout(400)
+        result = page.evaluate(JS_SCRAPE_CUSTOMIZE_WORKFLOW)
+        debug_event(
+            "customize_workflow_scraped",
+            program_id=program_id,
+            target_index=target_index,
+            found=result.get("found"),
+            stage_count=len(result.get("stages") or []),
+        )
+    except Exception as e:
+        result = {"found": False, "stages": [], "error": str(e)}
+        debug_event(
+            "customize_workflow_scrape_error",
+            program_id=program_id,
+            target_index=target_index,
+            error=str(e),
+            screenshot=debug_screenshot(page, f"target_{target_index}_customize_workflow_failed", program_id),
+        )
+    finally:
+        try:
+            close_buttons = page.locator(
+                ".q-dialog:visible button:has(i.material-icons:text-is('close')), "
+                ".q-dialog:visible button:has-text('Cancel'), "
+                ".q-dialog:visible button:has-text('CANCEL')"
+            )
+            if close_buttons.count() > 0:
+                close_buttons.first.click(timeout=2000)
+            else:
+                page.keyboard.press("Escape")
+        except Exception:
+            try:
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(150)
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+        try:
+            page.wait_for_selector("text=Customize workflow", state="hidden", timeout=2000)
+        except Exception:
+            pass
+        page.wait_for_timeout(300)
+    return result
 
 
 def wait_for_target_settings_values(page: Page, program_id: str, target_index: int, timeout: int = 8) -> dict[str, Any]:
@@ -807,6 +1097,305 @@ def scrape_target_data_panel(page: Page, program_id: str, target_index: int) -> 
         debug_event("target_data_table_error", program_id=program_id, target_index=target_index, error=str(e), url=page.url)
         return {"error": str(e), "headers": [], "rows": [], "average_row": None, "pagination": ""}
     
+def reset_to_targets_tab(page: Page, program_id: str) -> None:
+    """Return to a fresh Targets tab list after opening target-specific editors/dialogs."""
+    try:
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(150)
+    except Exception:
+        pass
+    try:
+        page.goto(f"{BASE_URL}/#/programs/edit/{program_id}")
+        wait_for_program_editor_ready(page, {"id": program_id}, timeout=20)
+    except Exception as e:
+        debug_event("targets_tab_reset_navigation_error", program_id=program_id, error=str(e), url=page.url)
+    if not click_tab(page, "Targets"):
+        debug_event("targets_tab_reset_failed", program_id=program_id, url=page.url)
+    page.wait_for_timeout(500)
+
+
+UI_ICON_WORDS = (
+    "arrow_drop_down",
+    "keyboard_arrow_down",
+    "assignment",
+    "track_changes",
+    "event",
+    "more_horiz",
+    "drag_indicator",
+    "content_paste",
+    "settings",
+    "tune",
+)
+
+
+def clean_ui_text(value: Any) -> str:
+    """Remove Quasar/material icon text that leaks into button labels."""
+    if value in (None, ""):
+        return ""
+    text = str(value)
+    for word in UI_ICON_WORDS:
+        text = re.sub(re.escape(word), " ", text, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def cleaned_sub_targets(sub_targets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    cleaned: list[dict[str, Any]] = []
+    for item in sub_targets or []:
+        if not isinstance(item, dict):
+            continue
+        copy = dict(item)
+        for key in ("target_type", "target_status", "type", "status"):
+            if key in copy:
+                copy[key] = clean_ui_text(copy.get(key))
+        cleaned.append(copy)
+    return cleaned
+
+def reset_to_program_editor(page: Page, program_id: str) -> None:
+    """Leave any target-specific editor/dialog and return to the normal program edit screen."""
+    try:
+        close_modal_without_saving(page)
+        page.wait_for_timeout(250)
+    except Exception:
+        pass
+    try:
+        page.goto(f"{BASE_URL}/#/programs/edit/{program_id}", wait_until="domcontentloaded", timeout=30_000)
+        wait_for_program_editor_ready(page, {"id": program_id}, timeout=20)
+    except Exception as e:
+        debug_event("program_editor_reset_error", program_id=program_id, error=str(e), url=page.url)
+def task_analysis_sub_targets_from_snapshot(snapshot: dict[str, Any], parent_index: int) -> list[dict[str, Any]]:
+    """Structure expanded Task Analysis step controls as nested sub-targets."""
+    controls = snapshot.get("controls") or []
+    default_settings = {
+        "prompt_level_template": "",
+        "observation": "",
+        "mastery_workflow": "",
+    }
+    for control in controls:
+        aria = control.get("aria_label") or ""
+        value = control.get("value") or ""
+        if aria == "Default prompt level template for sub-targets":
+            default_settings["prompt_level_template"] = value
+        elif aria == "Default observation":
+            default_settings["observation"] = value
+        elif aria == "Default mastery workflow for sub-targets":
+            default_settings["mastery_workflow"] = value
+
+    parent_label = snapshot.get("target_label") or ""
+    parent_type = snapshot.get("target_type") or ""
+    is_task_analysis = "task analysis" in str(parent_type).lower()
+    sub_targets: list[dict[str, Any]] = []
+    current: dict[str, Any] = {}
+    for control in controls:
+        placeholder = control.get("placeholder") or ""
+        value = control.get("value") or ""
+        if placeholder == "Discriminative Stimulus (SD)":
+            if current:
+                sub_targets.append(current)
+            current = {
+                "parent_target_index": parent_index,
+                "sub_target_index": len(sub_targets),
+                "sd": value,
+                "label": "",
+                "settings": dict(default_settings),
+            }
+        elif placeholder == "Target label..." and value and value != parent_label:
+            if not current:
+                current = {
+                    "parent_target_index": parent_index,
+                    "sub_target_index": len(sub_targets),
+                    "sd": "",
+                    "label": "",
+                    "settings": dict(default_settings),
+                }
+            current["label"] = value
+    if current:
+        sub_targets.append(current)
+
+    if not is_task_analysis and not sub_targets:
+        return []
+    return [item for item in sub_targets if item.get("label") or item.get("sd")]
+
+
+
+def target_card_summary(card: Any) -> dict[str, Any]:
+    try:
+        return card.evaluate(
+            """(card) => {
+                const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
+                const stripIcons = (s) => clean(clean(s).replace(/arrow_drop_down|keyboard_arrow_down|assignment|track_changes|event|more_horiz|drag_indicator|content_paste|settings|tune/g, ' '));
+                const labelInput = card.querySelector('[data-e2e="input-title-target"], input[placeholder="Target label..."]');
+                const sdInput = card.querySelector('input[placeholder="Discriminative Stimulus (SD)"]');
+                const typeButton = card.querySelector('[data-e2e="dropdown-target-type"]');
+                const statusButton = card.querySelector('[data-e2e="dropdown-target-status"]');
+                const text = clean(card.textContent);
+                const dateMatch = text.match(/\b\d{1,2}\/\d{1,2}\/\d{4}\b/);
+                return {
+                    label: labelInput ? (labelInput.value || clean(labelInput.textContent)) : '',
+                    sd: sdInput ? (sdInput.value || clean(sdInput.textContent)) : '',
+                    date: dateMatch ? dateMatch[0] : '',
+                    target_type: typeButton ? stripIcons(typeButton.textContent).replace(/target\s*/i, '').trim() : '',
+                    status: statusButton ? stripIcons(statusButton.textContent) : '',
+                    text_preview: text.slice(0, 240),
+                };
+            }"""
+        )
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def open_top_level_target_settings(page: Page, program_id: str, target_index: int) -> None:
+    """Open Target Settings for a top-level target from a fresh Targets tab."""
+    reset_to_targets_tab(page, program_id)
+    target_cards = page.locator('[data-draggable="true"]').filter(
+        has=page.locator('[data-e2e="input-title-target"]')
+    )
+    card = target_cards.nth(target_index)
+    card.scroll_into_view_if_needed(timeout=5000)
+    card.locator('[data-e2e="button-target-options"]').first.click(timeout=5000)
+    page.wait_for_timeout(250)
+    target_settings_item = page.locator('.q-menu:visible [data-e2e="list-item-settings-target"]')
+    if target_settings_item.count() < 1:
+        target_settings_item = page.locator(".q-menu:visible .q-item").filter(has_text="Target Settings")
+    target_settings_item.last.click(timeout=5000)
+    page.wait_for_timeout(750)
+    if not target_settings_visible(page):
+        card.click(timeout=5000)
+        page.wait_for_timeout(750)
+
+
+def nested_sub_target_cards(page: Page, parent_label: str) -> list[Any]:
+    cards = page.locator('[data-draggable="true"]').filter(
+        has=page.locator('[data-e2e="input-title-target"], input[placeholder="Target label..."]')
+    )
+    matches: list[Any] = []
+    try:
+        count = cards.count()
+    except Exception:
+        return matches
+    for card_index in range(count):
+        card = cards.nth(card_index)
+        summary = target_card_summary(card)
+        label = summary.get("label") or ""
+        sd = summary.get("sd") or ""
+        if label and label != parent_label and (sd or summary.get("date") or summary.get("target_type")):
+            matches.append(card)
+    return matches
+
+
+def click_target_menu_item_from_card(page: Page, card: Any, item_e2e: str, fallback_text: str) -> None:
+    card.scroll_into_view_if_needed(timeout=5000)
+    card.locator('[data-e2e="button-target-options"]').first.click(timeout=5000)
+    item = page.locator(f'.q-menu:visible [data-e2e="{item_e2e}"]')
+    try:
+        item.first.wait_for(state="visible", timeout=3000)
+    except Exception:
+        item = page.locator(".q-menu:visible .q-item").filter(has_text=re.compile(fallback_text, re.I))
+        item.first.wait_for(state="visible", timeout=3000)
+    item.last.click(timeout=5000)
+
+
+def scrape_task_analysis_sub_target_menus(
+    page: Page,
+    program_id: str,
+    parent_index: int,
+    parent_label: str,
+    sub_targets: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """For Task Analysis rows, scrape each nested step's own Target Settings and View Target Data menus."""
+    if not sub_targets:
+        return sub_targets
+
+    enriched: list[dict[str, Any]] = []
+    for sub_index, base_sub_target in enumerate(sub_targets):
+        sub_target = dict(base_sub_target)
+        sub_ref = f"{parent_index}.{sub_index}"
+        try:
+            open_top_level_target_settings(page, program_id, parent_index)
+            cards = nested_sub_target_cards(page, parent_label)
+            debug_event(
+                "task_analysis_sub_target_cards",
+                program_id=program_id,
+                parent_index=parent_index,
+                parent_label=parent_label,
+                requested_sub_index=sub_index,
+                card_count=len(cards),
+            )
+            if sub_index >= len(cards):
+                raise RuntimeError(f"Only found {len(cards)} nested sub-target cards")
+
+            card = cards[sub_index]
+            row_info = target_card_summary(card)
+            click_target_menu_item_from_card(page, card, "list-item-settings-target", r"target settings")
+            page.wait_for_timeout(750)
+            snapshot = page.evaluate(JS_SCRAPE_CURRENT_TAB)
+            settings = wait_for_target_settings_values(page, program_id, sub_ref)
+            settings["customize_workflow"] = scrape_customize_workflow(page, program_id, sub_ref)
+
+            sub_target.update({
+                "scraped_from_menu": True,
+                "target_label": row_info.get("label") or sub_target.get("label", ""),
+                "target_date": row_info.get("date", ""),
+                "target_type": clean_ui_text(row_info.get("target_type", "")),
+                "target_status": clean_ui_text(row_info.get("status", "")),
+                "target_settings_visible": target_settings_visible(page),
+                "target_settings": settings,
+                "controls": snapshot.get("controls") or [],
+                "visible_text": snapshot.get("visible_text") or [],
+            })
+
+            data_result: dict[str, Any] = {}
+            try:
+                open_top_level_target_settings(page, program_id, parent_index)
+                cards = nested_sub_target_cards(page, parent_label)
+                if sub_index >= len(cards):
+                    raise RuntimeError(f"Only found {len(cards)} nested sub-target cards before View Target Data")
+                click_target_menu_item_from_card(page, cards[sub_index], "list-item-view-target-data", r"view target data")
+                page.wait_for_timeout(500)
+                page.wait_for_selector("table.q-table", state="visible", timeout=5000)
+                data_result = scrape_target_data_panel(page, program_id, sub_ref)
+                close_modal_without_saving(page)
+            except Exception as e:
+                data_result = {"error": str(e)}
+                debug_event(
+                    "task_analysis_sub_target_data_error",
+                    program_id=program_id,
+                    parent_index=parent_index,
+                    sub_index=sub_index,
+                    sub_target_label=sub_target.get("target_label") or sub_target.get("label"),
+                    error=str(e),
+                    screenshot=debug_screenshot(page, f"target_{parent_index}_{sub_index}_view_data_failed", program_id),
+                )
+            sub_target["target_data"] = data_result
+
+            debug_event(
+                "task_analysis_sub_target_scraped",
+                program_id=program_id,
+                parent_index=parent_index,
+                sub_index=sub_index,
+                sub_target_label=sub_target.get("target_label") or sub_target.get("label"),
+                settings=settings,
+                data_headers=data_result.get("headers"),
+                data_rows=len(data_result.get("rows") or []),
+            )
+        except Exception as e:
+            sub_target["scraped_from_menu"] = False
+            sub_target["error"] = str(e)
+            debug_event(
+                "task_analysis_sub_target_error",
+                program_id=program_id,
+                parent_index=parent_index,
+                sub_index=sub_index,
+                sub_target_label=sub_target.get("label"),
+                error=str(e),
+                screenshot=debug_screenshot(page, f"target_{parent_index}_{sub_index}_subtarget_failed", program_id),
+            )
+        enriched.append(sub_target)
+
+    try:
+        open_top_level_target_settings(page, program_id, parent_index)
+    except Exception:
+        pass
+    return enriched
 def scrape_visible_target_details(page: Page, program_id: str) -> list[dict[str, Any]]:
     """Open each target row's data panel and scrape its target-specific settings."""
     targets: list[dict[str, Any]] = []
@@ -826,8 +1415,20 @@ def scrape_visible_target_details(page: Page, program_id: str) -> list[dict[str,
     target_cards = page.locator('[data-draggable="true"]').filter(
         has=page.locator('[data-e2e="input-title-target"]')
     )
-    count = target_cards.count()
+    count = max(len(target_rows), target_cards.count())
     for index in range(count):
+        reset_to_targets_tab(page, program_id)
+        target_rows = page.evaluate(JS_VISIBLE_TARGET_ROWS)
+        target_cards = page.locator('[data-draggable="true"]').filter(
+            has=page.locator('[data-e2e="input-title-target"]')
+        )
+        debug_event(
+            "target_iteration_reset",
+            program_id=program_id,
+            target_index=index,
+            visible_rows=len(target_rows),
+            card_count=target_cards.count(),
+        )
         row_info = target_rows[index] if index < len(target_rows) else {"index": index}
         label = row_info.get("label", "")
         try:
@@ -870,32 +1471,59 @@ def scrape_visible_target_details(page: Page, program_id: str) -> list[dict[str,
 
             snapshot = page.evaluate(JS_SCRAPE_CURRENT_TAB)
             target_settings = wait_for_target_settings_values(page, program_id, index)
+            target_settings["customize_workflow"] = scrape_customize_workflow(page, program_id, index)
             controls = control_value_map(snapshot)
             snapshot["target_label"] = label
             snapshot["target_date"] = row_info.get("date", "")
-            snapshot["target_type"] = row_info.get("target_type", "")
-            snapshot["target_status"] = row_info.get("status", "")
+            snapshot["target_type"] = clean_ui_text(row_info.get("target_type", ""))
+
+            status_chip = card.locator('[data-e2e="dropdown-target-status"]').first
+            try:
+                status_chip.hover(timeout=3000)
+                page.wait_for_timeout(400)
+                status_text = page.evaluate(
+                    """() => {
+                        const tip = [...document.querySelectorAll('.q-tooltip')]
+                            .map((t) => t.textContent.trim())
+                            .find((t) => /^status:/i.test(t));
+                        return tip ? tip.replace(/^status:\\s*/i, '').trim() : '';
+                    }"""
+                )
+                page.mouse.move(0, 0)
+            except Exception:
+                status_text = ""
+            snapshot["target_status"] = clean_ui_text(status_text or row_info.get("status", ""))
+
             snapshot["target_visible_index"] = index
             snapshot["target_settings_visible"] = target_settings_visible(page)
             snapshot["target_settings"] = target_settings
+            snapshot["sub_targets"] = task_analysis_sub_targets_from_snapshot(snapshot, index)
+            if "task analysis" in str(snapshot.get("target_type", "")).lower():
+                snapshot["sub_targets"] = scrape_task_analysis_sub_target_menus(page, program_id, index, label, snapshot["sub_targets"])
 
             view_data_result = {}
+            reset_to_targets_tab(page, program_id)
+            target_cards = page.locator('[data-draggable="true"]').filter(
+                has=page.locator('[data-e2e="input-title-target"]')
+            )
             try:
                 card = target_cards.nth(index)
                 card.scroll_into_view_if_needed(timeout=5000)
                 options = card.locator('[data-e2e="button-target-options"]').first
                 options.click(timeout=5000)
-                page.wait_for_timeout(250)
-                view_data_item = page.locator('.q-menu:visible [data-e2e="list-item-data-target"]')
-                if view_data_item.count() < 1:
+
+                view_data_item = page.locator('.q-menu:visible [data-e2e="list-item-view-target-data"]')
+                try:
+                    view_data_item.first.wait_for(state="visible", timeout=3000)
+                except Exception:
                     view_data_item = page.locator(".q-menu:visible .q-item").filter(
                         has_text=re.compile(r"view target data", re.I)
                     )
-                if view_data_item.count() < 1:
-                    debug_event("target_data_menu_item_missing", program_id=program_id, target_index=index, target_label=label)
-                    raise RuntimeError("'View target data' item not found in menu")
+                    view_data_item.first.wait_for(state="visible", timeout=3000)
+
                 view_data_item.last.click(timeout=5000)
-                page.wait_for_timeout(2000)
+                page.wait_for_timeout(500)
+                page.wait_for_selector("table.q-table", state="visible", timeout=5000)
                 view_data_result = scrape_target_data_panel(page, program_id, index)
                 debug_event(
                     "target_data_scraped",
@@ -905,12 +1533,13 @@ def scrape_visible_target_details(page: Page, program_id: str) -> list[dict[str,
                     headers=view_data_result.get("headers"),
                     row_count=len(view_data_result.get("rows") or []),
                 )
+                close_modal_without_saving(page)
             except Exception as e:
                 view_data_result = {"error": str(e)}
                 debug_event("target_data_error", program_id=program_id, target_index=index, target_label=label, error=str(e),
                     screenshot=debug_screenshot(page, f"target_{index}_view_data_failed", program_id))
-            snapshot["target_data"] = view_data_result
 
+            snapshot["target_data"] = view_data_result
             targets.append(snapshot)
             debug_event(
                 "target_detail_scraped",
@@ -918,7 +1547,7 @@ def scrape_visible_target_details(page: Page, program_id: str) -> list[dict[str,
                 target_index=index,
                 target_label=label,
                 target_date=row_info.get("date", ""),
-                target_type=row_info.get("target_type", ""),
+                target_type=clean_ui_text(row_info.get("target_type", "")),
                 settings_visible=snapshot["target_settings_visible"],
                 target_settings=target_settings,
                 control_count=len(snapshot.get("controls") or []),
@@ -928,8 +1557,8 @@ def scrape_visible_target_details(page: Page, program_id: str) -> list[dict[str,
             targets.append({
                 "target_label": label,
                 "target_date": row_info.get("date", ""),
-                "target_type": row_info.get("target_type", ""),
-                "target_status": row_info.get("status", ""),
+                "target_type": clean_ui_text(row_info.get("target_type", "")),
+                "target_status": clean_ui_text(row_info.get("status", "")),
                 "target_visible_index": index,
                 "error": str(e),
                 "screenshot": screenshot,
@@ -943,7 +1572,46 @@ def scrape_visible_target_details(page: Page, program_id: str) -> list[dict[str,
                 screenshot=screenshot,
             )
 
+    reset_to_program_editor(page, program_id)
     return targets
+
+def target_settings_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Dedicated sheet for per-target Target Settings values."""
+    rows: list[dict[str, Any]] = []
+    for record in records:
+        program = record["program"]
+        detail = record.get("detail") or {}
+        tabs = detail.get("tabs") or {}
+        targets_tab = tabs.get("Targets") or {}
+        program_id = program.get("id") or ""
+        program_name = program.get("programName") or program.get("name") or ""
+        for target in targets_tab.get("visible_target_details") or []:
+            target = target or {}
+            controls = control_value_map(target)
+            settings = target.get("target_settings") or {}
+            workflow = target.get("resolved_mastery_workflow") or {}
+            prompt_template = target.get("resolved_prompt_level_template") or {}
+            target_label = target.get("target_label") or target.get("label") or controls.get("Target label...") or controls.get("Target label") or ""
+            prompt_name = settings.get("prompt_level_template") or controls.get("Prompt level template") or prompt_template.get("name", "")
+            mastery_name = settings.get("mastery_workflow") or controls.get("Mastery Workflow") or workflow.get("name", "")
+            rows.append({
+                "hirasmus_id": target.get("id", ""),
+                "client_name": record["client_name"],
+                "client_id": record["client_id"],
+                "program_id": program_id,
+                "program_name": program_name,
+                "target_label": target_label,
+                "measurement": settings.get("measurement", "") or controls.get("Measurement", "") or target.get("resolved_measurement", ""),
+                "prompt_level_template_name": prompt_name,
+                "prompt_level_template_outcome_measurement": prompt_template.get("outcome_measurement", ""),
+                "prompt_level_template_is_default": prompt_template.get("is_default", ""),
+                "prompt_level_template_json": normalize_json_value(prompt_template or {"name": prompt_name}),
+                "mastery_workflow_name": mastery_name,
+                "mastery_workflow_json": normalize_json_value(workflow or {"name": mastery_name}),
+                "target_settings_json": normalize_json_value(settings),
+                "customize_workflow_json": normalize_json_value(settings.get("customize_workflow")),
+            })
+    return rows
 
 
 def wait_for_program_editor_ready(
@@ -1072,9 +1740,19 @@ def open_program_editor(page: Page, program: dict[str, Any], client_id: str) -> 
     )
     raise TimeoutError(f"Could not load program editor for {program_id}: {last_error}")
 
+def is_abc_program(page: Page) -> bool:
+    """Structural detection: ABC (Behavior Incidents) programs show 'Group title' inputs
+    on the Targets tab. Confirmed program.type is a generic lowercase string ('simple',
+    'frequency', etc.) that does not reliably distinguish ABC programs, so we detect by
+    the actual rendered structure instead of guessing the raw type enum."""
+    try:
+        return page.locator('input[aria-label="Group title"]').count() > 0
+    except Exception:
+        return False
 
 def scrape_program_detail(page: Page, program: dict[str, Any], client_id: str) -> dict[str, Any]:
     program_id = program["id"]
+    program_type = (program.get("type") or "").upper()
     editor_status = open_program_editor(page, program, client_id)
     state_detail = page.evaluate(JS_SCRAPE_CURRENT_PROGRAM_STATE, program_id)
     details: dict[str, Any] = {
@@ -1082,16 +1760,58 @@ def scrape_program_detail(page: Page, program: dict[str, Any], client_id: str) -
         "editor_status": editor_status,
         "state_detail": state_detail,
         "tabs": {},
+        "hirasmus_id": program_id,
+        "hirasmus_entity_type": "client_program",
+        "hirasmus_parent_id": program.get("parentFolder") or None,
+        "hirasmus_template_id": program.get("templateId") or program.get("sourceTemplateId") or None,
+        "scraped_at": dt.datetime.now(dt.timezone.utc).isoformat(),
     }
+
     for tab_name in TAB_NAMES:
+        if tab_name == "Instructions":
+            details["tabs"][tab_name] = {"by_audience": scrape_instructions_from_state(program)}
+            continue
+
         if click_tab(page, tab_name):
             details["tabs"][tab_name] = page.evaluate(JS_SCRAPE_CURRENT_TAB)
+            if tab_name == "Treatment":
+                details["tabs"][tab_name]["mastery_workflow_detail"] = (
+                    resolve_workflow_and_prompt_template(page, program.get("workflow"), None) or {}
+                ).get("workflow")
+            if tab_name == "Data Recording":
+                details["tabs"][tab_name]["prompt_level_detail"] = (
+                    resolve_workflow_and_prompt_template(page, None, program.get("promptLevelTemplate")) or {}
+                ).get("prompt_level_template")
             if tab_name == "Targets":
-                details["tabs"][tab_name]["visible_target_details"] = scrape_visible_target_details(page, program_id)
+                debug_event(
+                    "targets_tab_scrape_start",
+                    program_id=program_id,
+                    program_name=program.get("name"),
+                    program_type=program_type,
+                )
+                if is_abc_program(page):
+                    details["tabs"][tab_name]["abc_groups"] = scrape_abc_groups(page, program_id)
+                    details["tabs"][tab_name]["visible_target_details"] = []
+                    debug_event(
+                        "targets_tab_scrape_done",
+                        program_id=program_id,
+                        mode="abc_groups",
+                        target_count=0,
+                    )
+                else:
+                    target_details = scrape_visible_target_details(page, program_id)
+                    details["tabs"][tab_name]["visible_target_details"] = target_details
+                    debug_event(
+                        "targets_tab_scrape_done",
+                        program_id=program_id,
+                        mode="targets",
+                        target_count=len(target_details),
+                    )
+                    reset_to_program_editor(page, program_id)
         else:
             details["tabs"][tab_name] = {"error": f"Could not open tab {tab_name}"}
-    return details
 
+    return details
 
 def extract_for_client(
     page: Page,
@@ -1146,17 +1866,10 @@ def extract_for_client(
                 tabs=list((detail.get("tabs") or {}).keys()),
             )
         except Exception as e:
+            import traceback
+            traceback.print_exc()
             detail = {"error": str(e), "tabs": {}}
             print(f"          ERROR: {e}")
-            debug_event(
-                "program_scrape_error",
-                client_id=client_id,
-                client_name=client_name,
-                index=index,
-                program_id=program.get("id"),
-                program_name=name,
-                error=str(e),
-            )
         finally:
             try:
                 page.goto(f"{BASE_URL}/#/programs", wait_until="domcontentloaded", timeout=30_000)
@@ -1212,14 +1925,6 @@ def control_value_map(tab: dict[str, Any]) -> dict[str, str]:
                 key = f"{key} {len([k for k in result if k.startswith(key)]) + 1}"
             result[key] = value
     return result
-
-
-def first_present(mapping: dict[str, Any], keys: list[str]) -> Any:
-    for key in keys:
-        value = mapping.get(key)
-        if value not in (None, ""):
-            return value
-    return ""
 
 
 def normalize_json_value(value: Any) -> str:
@@ -1324,7 +2029,6 @@ def apply_start_client_filter(clients: list[dict[str, Any]]) -> list[dict[str, A
 
 def target_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    seen_keys: set[tuple[str, str, str, str]] = set()
 
     for record in records:
         program = record["program"]
@@ -1337,32 +2041,133 @@ def target_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         for target in targets_tab.get("visible_target_details") or []:
             controls = control_value_map(target)
             settings = target.get("target_settings") or {}
-            label = target.get("target_label") or controls.get("Target label...") or controls.get("Target label") or ""
+            label = target.get("target_label") or target.get("label") or controls.get("Target label...") or controls.get("Target label") or ""
             row = {
                 "source": "target_row",
                 "scraped_date": record.get("scraped_date", ""),
+            "hirasmus_id": record.get("detail", {}).get("hirasmus_id", program.get("id")),
+            "hirasmus_parent_id": record.get("detail", {}).get("hirasmus_parent_id", ""),
+            "hirasmus_template_id": record.get("detail", {}).get("hirasmus_template_id", ""),
+            "instructions_all": normalize_json_value(((tabs.get("Instructions") or {}).get("by_audience") or {}).get("ALL")),
+            "instructions_professionals": normalize_json_value(((tabs.get("Instructions") or {}).get("by_audience") or {}).get("PROFESSIONALS")),
+            "abc_groups_json": normalize_json_value((tabs.get("Targets") or {}).get("abc_groups")),
+            "mastery_workflow_detail_json": normalize_json_value((tabs.get("Treatment") or {}).get("mastery_workflow_detail")),
+            "prompt_level_detail_json": normalize_json_value((tabs.get("Data Recording") or {}).get("prompt_level_detail")),
                 "client_name": record["client_name"],
                 "client_id": record["client_id"],
                 "folder_path": record["folder_path"],
                 "program_id": program_id,
                 "program_name": program_name,
-                "target_index": target.get("target_visible_index", ""),
-                "target_id": "",
+                "target_index": target.get("target_visible_index", target.get("order", "")),
+                "target_id": target.get("id", ""),
                 "target_label": label,
-                "target_date": target.get("target_date", ""),
-                "target_type": target.get("target_type", ""),
-                "target_status": target.get("target_status", ""),
-                "prompt_level_template": settings.get("prompt_level_template", "") or controls.get("Prompt level template", ""),
-                "measurement": settings.get("measurement", "") or controls.get("Measurement", ""),
-                "mastery_workflow": settings.get("mastery_workflow", "") or controls.get("Mastery Workflow", ""),
+                "target_date": normalize_json_value(target.get("target_date") or target.get("introduction_date")),
+                "introduction_date": normalize_json_value(target.get("introduction_date") or target.get("target_date")),
+                "target_type": clean_ui_text(target.get("target_type") or target.get("type", "")),
+                "target_status": clean_ui_text(target.get("target_status") or target.get("status", "")),
+                "target_order": target.get("order", ""),
+                "mastery_date": normalize_json_value(target.get("mastery_date")),
+                "aborted_date": normalize_json_value(target.get("aborted_date")),
+                "hold_date": normalize_json_value(target.get("hold_date")),
+                "prompt_level_template": settings.get("prompt_level_template", "") or controls.get("Prompt level template", "") or normalize_json_value((target.get("resolved_prompt_level_template") or {}).get("template_name")),
+                "measurement": settings.get("measurement", "") or controls.get("Measurement", "") or target.get("resolved_measurement", ""),
+                "mastery_workflow": settings.get("mastery_workflow", "") or controls.get("Mastery Workflow", "") or normalize_json_value((target.get("resolved_mastery_workflow") or {}).get("workflow_name")),
                 "settings_visible": target.get("target_settings_visible", ""),
                 "data_table_json": json.dumps(target.get("tables") or [], ensure_ascii=False, default=str),
+                "sub_targets_json": normalize_json_value(cleaned_sub_targets(target.get("sub_targets") or [])),
             }
             key = (row["source"], program_id, str(row["target_index"]), row["target_label"])
-            seen_keys.add(key)
             rows.append(row)
 
     return rows
+
+def data_table_objects(headers: list[str], rows: list[list[Any]]) -> list[dict[str, Any]]:
+    return [
+        {header: row[index] if index < len(row) else "" for index, header in enumerate(headers)}
+        for row in rows
+    ]
+
+
+def target_json_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return one nested JSON object per target instead of one row per data point."""
+    target_objects: list[dict[str, Any]] = []
+    for record in records:
+        program = record["program"]
+        detail = record.get("detail") or {}
+        tabs = detail.get("tabs") or {}
+        targets_tab = tabs.get("Targets") or {}
+        program_id = program.get("id") or ""
+        program_name = program.get("programName") or program.get("name") or ""
+        instructions = (tabs.get("Instructions") or {}).get("by_audience") or {}
+        program_context = {
+            "scraped_date": record.get("scraped_date", ""),
+            "client": {
+                "id": record.get("client_id", ""),
+                "name": record.get("client_name", ""),
+            },
+            "program": {
+                "id": program_id,
+                "name": program_name,
+                "type": program.get("type", ""),
+                "status": program.get("status", ""),
+                "folder_path": record.get("folder_path", ""),
+                "hirasmus_id": detail.get("hirasmus_id", program_id),
+                "hirasmus_parent_id": detail.get("hirasmus_parent_id", ""),
+                "hirasmus_template_id": detail.get("hirasmus_template_id", ""),
+                "instructions": instructions,
+                "mastery_workflow_detail": (tabs.get("Treatment") or {}).get("mastery_workflow_detail"),
+                "prompt_level_detail": (tabs.get("Data Recording") or {}).get("prompt_level_detail"),
+                "abc_groups": targets_tab.get("abc_groups"),
+            },
+        }
+
+        for target in targets_tab.get("visible_target_details") or []:
+            target = target or {}
+            controls = control_value_map(target)
+            settings = target.get("target_settings") or {}
+            data = target.get("target_data") or {}
+            headers = data.get("headers") or []
+            average_row = data.get("average_row")
+            average = None
+            if average_row and headers:
+                average = {header: average_row[index] if index < len(average_row) else "" for index, header in enumerate(headers)}
+
+            label = target.get("target_label") or target.get("label") or controls.get("Target label...") or controls.get("Target label") or ""
+            target_objects.append({
+                **program_context,
+                "target": {
+                    "id": target.get("id", ""),
+                    "index": target.get("target_visible_index", target.get("order", "")),
+                    "label": label,
+                    "date": target.get("target_date") or target.get("introduction_date") or "",
+                    "introduction_date": target.get("introduction_date") or target.get("target_date") or "",
+                    "type": clean_ui_text(target.get("target_type") or target.get("type", "")),
+                    "status": clean_ui_text(target.get("target_status") or target.get("status", "")),
+                    "order": target.get("order", ""),
+                    "mastery_date": target.get("mastery_date"),
+                    "aborted_date": target.get("aborted_date"),
+                    "hold_date": target.get("hold_date"),
+                    "settings_visible": target.get("target_settings_visible", ""),
+                    "sub_targets": cleaned_sub_targets(target.get("sub_targets") or []),
+                    "settings": {
+                        "prompt_level_template": settings.get("prompt_level_template", "") or controls.get("Prompt level template", ""),
+                        "measurement": settings.get("measurement", "") or controls.get("Measurement", ""),
+                        "mastery_workflow": settings.get("mastery_workflow", "") or controls.get("Mastery Workflow", ""),
+                        "customize_workflow": settings.get("customize_workflow"),
+                        "raw": settings,
+                    },
+                    "data": {
+                        "headers": headers,
+                        "average": average,
+                        "sessions": data_table_objects(headers, data.get("rows") or []),
+                        "pagination": data.get("pagination", ""),
+                        "error": data.get("error", ""),
+                        "not_scraped": data.get("not_scraped", False),
+                    },
+                },
+            })
+    return target_objects
+
 
 def target_data_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Flatten per-target session data into one row per data point."""
@@ -1376,9 +2181,9 @@ def target_data_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         program_name = program.get("programName") or program.get("name") or ""
 
         for target in targets_tab.get("visible_target_details") or []:
-            label = target.get("target_label", "")
-            target_type = target.get("target_type", "")
-            target_status = target.get("target_status", "")
+            label = target.get("target_label") or target.get("label", "")
+            target_type = clean_ui_text(target.get("target_type") or target.get("type", ""))
+            target_status = clean_ui_text(target.get("target_status") or target.get("status", ""))
             data = target.get("target_data") or {}
             headers = data.get("headers") or []
             data_rows_list = data.get("rows") or []
@@ -1386,6 +2191,14 @@ def target_data_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
             base = {
                 "scraped_date": record.get("scraped_date", ""),
+            "hirasmus_id": record.get("detail", {}).get("hirasmus_id", program.get("id")),
+            "hirasmus_parent_id": record.get("detail", {}).get("hirasmus_parent_id", ""),
+            "hirasmus_template_id": record.get("detail", {}).get("hirasmus_template_id", ""),
+            "instructions_all": normalize_json_value(((tabs.get("Instructions") or {}).get("by_audience") or {}).get("ALL")),
+            "instructions_professionals": normalize_json_value(((tabs.get("Instructions") or {}).get("by_audience") or {}).get("PROFESSIONALS")),
+            "abc_groups_json": normalize_json_value((tabs.get("Targets") or {}).get("abc_groups")),
+            "mastery_workflow_detail_json": normalize_json_value((tabs.get("Treatment") or {}).get("mastery_workflow_detail")),
+            "prompt_level_detail_json": normalize_json_value((tabs.get("Data Recording") or {}).get("prompt_level_detail")),
                 "client_name": record["client_name"],
                 "client_id": record["client_id"],
                 "program_id": program_id,
@@ -1442,6 +2255,14 @@ def flat_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
         rows.append({
             "scraped_date": record.get("scraped_date", ""),
+            "hirasmus_id": record.get("detail", {}).get("hirasmus_id", program.get("id")),
+            "hirasmus_parent_id": record.get("detail", {}).get("hirasmus_parent_id", ""),
+            "hirasmus_template_id": record.get("detail", {}).get("hirasmus_template_id", ""),
+            "instructions_all": normalize_json_value(((tabs.get("Instructions") or {}).get("by_audience") or {}).get("ALL")),
+            "instructions_professionals": normalize_json_value(((tabs.get("Instructions") or {}).get("by_audience") or {}).get("PROFESSIONALS")),
+            "abc_groups_json": normalize_json_value((tabs.get("Targets") or {}).get("abc_groups")),
+            "mastery_workflow_detail_json": normalize_json_value((tabs.get("Treatment") or {}).get("mastery_workflow_detail")),
+            "prompt_level_detail_json": normalize_json_value((tabs.get("Data Recording") or {}).get("prompt_level_detail")),
             "client_name": record["client_name"],
             "client_id": record["client_id"],
             "folder_path": record["folder_path"],
@@ -1510,7 +2331,12 @@ def write_sheet(wb: Any, title: str, rows: list[dict[str, Any]], widths: dict[st
     ws.auto_filter.ref = ws.dimensions
 
 
-def save_xlsx(program_rows: list[dict[str, Any]], target_rows_data: list[dict[str, Any]], target_data: list[dict[str, Any]] | None = None) -> None:
+def save_xlsx(
+    program_rows: list[dict[str, Any]],
+    target_rows_data: list[dict[str, Any]],
+    target_settings_data: list[dict[str, Any]] | None = None,
+    target_data: list[dict[str, Any]] | None = None,
+) -> None:
     try:
         from openpyxl import Workbook
     except ImportError:
@@ -1536,24 +2362,39 @@ def save_xlsx(program_rows: list[dict[str, Any]], target_rows_data: list[dict[st
         "program_name": 34,
         "target_label": 42,
         "target_date": 16,
+        "introduction_date": 16,
         "target_type": 22,
         "target_status": 18,
         "prompt_level_template": 34,
         "measurement": 24,
         "mastery_workflow": 45,
         "data_table_json": 60,
+        "sub_targets_json": 60,
     }
-    if program_rows:
-        write_sheet(wb, "Programs", program_rows, program_widths)
-    if target_rows_data:
-        write_sheet(wb, "Targets", target_rows_data, target_widths)
-
+    target_settings_widths = {
+        "client_name": 24,
+        "program_name": 34,
+        "target_label": 42,
+        "measurement": 24,
+        "prompt_level_template_name": 34,
+        "mastery_workflow_name": 45,
+        "prompt_level_template_json": 60,
+        "mastery_workflow_json": 60,
+        "customize_workflow_json": 60,
+    }
     target_data_widths = {
         "client_name": 24, "program_name": 34, "target_label": 42,
         "target_type": 22, "target_status": 18, "row_type": 12,
         "Date": 14, "Session": 20, "Trials": 12,
         "Min Trial Count": 16, "Percent Correct": 18,
     }
+
+    if program_rows:
+        write_sheet(wb, "Programs", program_rows, program_widths)
+    if target_rows_data:
+        write_sheet(wb, "Targets", target_rows_data, target_widths)
+    if target_settings_data:
+        write_sheet(wb, "Target Settings", target_settings_data, target_settings_widths)
     if target_data:
         write_sheet(wb, "Target Data", target_data, target_data_widths)
 
@@ -1562,19 +2403,35 @@ def save_xlsx(program_rows: list[dict[str, Any]], target_rows_data: list[dict[st
     print(f"Saved XLSX: {OUTPUT_XLSX.resolve()}")
 
 
+def save_json(data: Any, path: Path, label: str) -> None:
+    temp_path = path.with_suffix(path.suffix + ".tmp")
+    with temp_path.open("w", encoding="utf-8", newline="\n") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False, default=str)
+    os.replace(temp_path, path)
+    print(f"Saved {label}: {path.resolve()}")
+
+
 def save_outputs(records: list[dict[str, Any]]) -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    OUTPUT_JSON.write_text(json.dumps(records, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
-    
+    temp_json = OUTPUT_JSON.with_suffix(OUTPUT_JSON.suffix + ".tmp")
+    with temp_json.open("w", encoding="utf-8", newline="\n") as f:
+        json.dump(records, f, indent=2, ensure_ascii=False, default=str)
+    os.replace(temp_json, OUTPUT_JSON)
+
     print(f"Saved JSON: {OUTPUT_JSON.resolve()}")
     rows = flat_rows(records)
     targets = target_rows(records)
+    target_settings = target_settings_rows(records)
+    target_json = target_json_records(records)
+    tdata = target_data_rows(records)
+    save_json(target_json, OUTPUT_TARGETS_JSON, "target JSON")
     save_csv(rows, OUTPUT_CSV, "program CSV")
     save_csv(targets, OUTPUT_TARGETS_CSV, "target CSV")
-    tdata = target_data_rows(records)                        
-    save_csv(tdata, OUTPUT_TARGET_DATA_CSV, "target data CSV") 
-    if rows or targets or tdata:
-        save_xlsx(rows, targets, tdata)                    
+    save_csv(target_settings, OUTPUT_TARGET_SETTINGS_CSV, "target settings CSV")
+    save_csv(tdata, OUTPUT_TARGET_DATA_CSV, "target data CSV")
+    if rows or targets or target_settings or tdata:
+        save_xlsx(rows, targets, target_settings, tdata)
+
 
 def main() -> None:
     email = env_or_prompt("HIRASMUS_EMAIL", "Hi Rasmus email: ")
@@ -1639,3 +2496,19 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

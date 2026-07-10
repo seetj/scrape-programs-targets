@@ -1,0 +1,7 @@
+venv\
+.agents\
+__pycache__\
+output\
+debug_screenshots\
+
+.env
