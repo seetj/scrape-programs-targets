@@ -148,14 +148,23 @@ JS_GET_PINIA_STATE = """
   const clients = clientCandidates
     .map(asArray)
     .find((items) => items.some((item) => item && item.type === 'client')) || [];
+  const firstObject = (values) => values.find((value) => value && typeof value === 'object') || null;
+  const currentClient = firstObject([
+    state.auth && state.auth.currentClient,
+    state.clients && state.clients.currentClient,
+    state.clients && state.clients.selectedClient,
+    state.client && state.client.currentClient,
+    state.programs && state.programs.currentClient,
+    pinia._s && pinia._s.get('auth') && pinia._s.get('auth').currentClient,
+    pinia._s && pinia._s.get('clients') && pinia._s.get('clients').currentClient,
+    pinia._s && pinia._s.get('clients') && pinia._s.get('clients').selectedClient,
+    pinia._s && pinia._s.get('programs') && pinia._s.get('programs').currentClient,
+  ]);
   return {
     clients,
     storeKeys: Object.keys(state),
-    currentClientId: state.auth && state.auth.currentClient
-      ? state.auth.currentClient.id : null,
-    currentClientName: state.auth && state.auth.currentClient
-      ? state.auth.currentClient.clientName || state.auth.currentClient.name || null
-      : null,
+    currentClientId: currentClient ? currentClient.id : null,
+    currentClientName: currentClient ? currentClient.clientName || currentClient.name || null : null,
   };
 }
 """
@@ -202,6 +211,18 @@ JS_GET_PROGRAMS = """
     return found;
   };
   const currentClient = state.auth.currentClient;
+  const currentClientCandidates = [
+    state.auth && state.auth.currentClient,
+    state.clients && state.clients.currentClient,
+    state.clients && state.clients.selectedClient,
+    state.client && state.client.currentClient,
+    state.programs && state.programs.currentClient,
+    pinia._s && pinia._s.get('auth') && pinia._s.get('auth').currentClient,
+    pinia._s && pinia._s.get('clients') && pinia._s.get('clients').currentClient,
+    pinia._s && pinia._s.get('clients') && pinia._s.get('clients').selectedClient,
+    pinia._s && pinia._s.get('programs') && pinia._s.get('programs').currentClient,
+  ];
+  const selectedClient = currentClientCandidates.find((item) => item && typeof item === 'object') || currentClient;
   const programCandidates = [
     { path: 'state.programs.programs', items: asArray(state.programs && state.programs.programs) },
     ...collectProgramLists(state.programs, 'state.programs'),
@@ -214,9 +235,9 @@ JS_GET_PROGRAMS = """
     isLoading: state.programs ? !!state.programs.isLoadingPrograms : false,
     programs: bestPrograms.items.filter(looksLikeProgram),
     programsPath: bestPrograms.path,
-    currentClientId: currentClient && typeof currentClient === 'object'
-      ? currentClient.id
-      : currentClient,
+    currentClientId: selectedClient && typeof selectedClient === 'object'
+      ? selectedClient.id
+      : selectedClient,
   };
 }
 """
@@ -818,18 +839,28 @@ def click_client_option(page: Page, client_name: str) -> None:
         page.keyboard.type(client_name, delay=20)
     time.sleep(1)
 
+    menu_locator = page.locator(
+        '[role="listbox"], .v-menu--active, .q-menu, .q-menu--square, .multiselect__content-wrapper'
+    )
     option_locators = [
-        page.get_by_role("option", name=re.compile(escaped_name, re.I)),
-        page.get_by_role("listitem").filter(has_text=re.compile(escaped_name, re.I)),
-        page.locator('[role="listbox"]').get_by_text(client_name, exact=False),
-        page.locator(".v-menu--active").get_by_text(client_name, exact=False),
-        page.locator(".q-menu").get_by_text(client_name, exact=False),
-        page.get_by_text(client_name, exact=False),
+        menu_locator.get_by_role("option", name=re.compile(escaped_name, re.I)),
+        menu_locator.get_by_role("listitem").filter(has_text=re.compile(escaped_name, re.I)),
+        menu_locator.locator('[role="option"]').filter(has_text=re.compile(escaped_name, re.I)),
+        menu_locator.locator('[role="listitem"]').filter(has_text=re.compile(escaped_name, re.I)),
+        menu_locator.locator(".q-item, .v-list-item, .multiselect__option").filter(has_text=re.compile(escaped_name, re.I)),
+        menu_locator.get_by_text(client_name, exact=False),
     ]
     last_error = None
     for locator in option_locators:
         try:
-            locator.last.click(timeout=10_000)
+            locator.first.click(timeout=10_000)
+            return
+        except Exception as e:
+            last_error = e
+    if search_box:
+        try:
+            page.keyboard.press("Enter")
+            time.sleep(1)
             return
         except Exception as e:
             last_error = e
@@ -839,8 +870,10 @@ def click_client_option(page: Page, client_name: str) -> None:
 def select_client_in_ui(page: Page, client: dict[str, Any]) -> None:
     client_id = client["id"]
     client_name = client.get("clientName", client_id)
-    page.goto(f"{BASE_URL}/#/")
+    page.goto(f"{BASE_URL}/#/programs")
     state = wait_for_pinia_state(page, timeout=30)
+    if state.get("currentClientId") == client_id:
+        return
     current_name = state.get("currentClientName")
 
     open_selectors = []
@@ -868,12 +901,23 @@ def select_client_in_ui(page: Page, client: dict[str, Any]) -> None:
     click_client_option(page, client_name)
 
     deadline = time.time() + 30
+    last_state = None
     while time.time() < deadline:
         state = wait_for_pinia_state(page, timeout=5)
-        if state.get("currentClientId") == client_id:
+        last_state = state
+        current_id = state.get("currentClientId")
+        current_name = state.get("currentClientName")
+        if current_id == client_id:
+            return
+        if normalize_name(current_name or "") == normalize_name(client_name):
+            page.goto(f"{BASE_URL}/#/programs")
             return
         time.sleep(0.5)
-    raise RuntimeError(f"Selected '{client_name}', but currentClientId did not update.")
+    raise RuntimeError(
+        f"Selected '{client_name}', but currentClientId did not update "
+        f"(currentClientId={last_state.get('currentClientId') if last_state else None}, "
+        f"currentClientName={last_state.get('currentClientName') if last_state else None})."
+    )
 
 
 def build_folder_paths(programs: list[dict[str, Any]]) -> dict[str, str]:
