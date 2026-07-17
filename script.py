@@ -242,6 +242,42 @@ JS_GET_PROGRAMS = """
 }
 """
 
+JS_OPEN_CLIENT_DROPDOWN = """
+(currentName) => {
+  const visible = (el) => {
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+  };
+  const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+  const candidates = [
+    ...document.querySelectorAll(
+      '[role="combobox"], [aria-haspopup="listbox"], .v-select, .q-select, .multiselect, button, [role="button"]'
+    ),
+  ].filter(visible);
+  const current = clean(currentName).toLowerCase();
+  const scored = candidates.map((el) => {
+    const text = clean(el.textContent).toLowerCase();
+    const aria = clean(el.getAttribute('aria-label')).toLowerCase();
+    const title = clean(el.getAttribute('title')).toLowerCase();
+    const combined = `${text} ${aria} ${title}`;
+    let score = 0;
+    if (current && combined.includes(current)) score += 100;
+    if (/\\b(client|child|select client|select child)\\b/.test(combined)) score += 50;
+    if (el.getAttribute('role') === 'combobox') score += 20;
+    if (el.getAttribute('aria-haspopup') === 'listbox') score += 20;
+    if (el.matches('.v-select, .q-select, .multiselect')) score += 15;
+    if (/program|target|save|cancel|preview|manage fields/i.test(combined)) score -= 30;
+    return { el, score, text: clean(el.textContent).slice(0, 120) };
+  }).filter((item) => item.score > 0).sort((a, b) => b.score - a.score);
+  if (!scored.length) {
+    return { ok: false, count: candidates.length, reason: 'no scored candidates' };
+  }
+  scored[0].el.click();
+  return { ok: true, score: scored[0].score, text: scored[0].text };
+}
+"""
+
 
 JS_SCRAPE_CURRENT_TAB = """
 () => {
@@ -765,20 +801,28 @@ def wait_for_clients_loaded(page: Page, timeout: int = 30) -> dict[str, Any]:
     raise RuntimeError("Timed out waiting for clients.")
 
 
-def wait_for_programs_loaded(page: Page, expected_client_id: str, timeout: int = 30) -> list[dict[str, Any]]:
+def wait_for_programs_loaded(
+    page: Page,
+    expected_client_id: str,
+    timeout: int = 30,
+    require_client_id: bool = True,
+    quiet: bool = False,
+) -> list[dict[str, Any]]:
     deadline = time.time() + timeout
     last_result = None
     while time.time() < deadline:
         result = page.evaluate(JS_GET_PROGRAMS)
         last_result = result
+        client_matches = result and result.get("currentClientId") == expected_client_id
+        client_unknown_but_allowed = result and not require_client_id and result.get("currentClientId") is None
         if (
             result
-            and result.get("currentClientId") == expected_client_id
+            and (client_matches or client_unknown_but_allowed)
             and (not result.get("isLoading") or result.get("programs"))
         ):
             return result.get("programs") or []
         time.sleep(0.5)
-    if last_result:
+    if last_result and not quiet:
         print(
             "     Timed out waiting for programs: "
             f"currentClientId={last_result.get('currentClientId')}, "
@@ -813,6 +857,63 @@ def click_first_available(page: Page, selectors: list[str], timeout: int = 1500)
     return None
 
 
+CLIENT_MENU_SELECTOR = (
+    '[role="listbox"], .v-menu--active, .q-menu, .q-menu--square, '
+    '.multiselect__content-wrapper'
+)
+
+
+def client_menu_is_open(page: Page, timeout: int = 1000) -> bool:
+    menu = page.locator(CLIENT_MENU_SELECTOR)
+    for index in range(menu.count()):
+        try:
+            if menu.nth(index).is_visible(timeout=timeout):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def open_client_dropdown(page: Page, current_name: str | None) -> str | None:
+    open_selectors = []
+    if current_name:
+        open_selectors.extend([
+            f'button:has-text("{current_name}")',
+            f'[role="button"]:has-text("{current_name}")',
+            f'[role="combobox"]:has-text("{current_name}")',
+        ])
+    open_selectors.extend([
+        '[role="combobox"]',
+        '[aria-haspopup="listbox"]',
+        ".v-select",
+        ".q-select",
+        ".multiselect",
+        'button:has-text("Client")',
+        '[role="button"]:has-text("Client")',
+        'button:has-text("Child")',
+        '[role="button"]:has-text("Child")',
+        "text=Select Client",
+        "text=Select client",
+        "text=Select Child",
+        "text=Select child",
+    ])
+
+    for selector in open_selectors:
+        try:
+            page.locator(selector).first.click(timeout=2000)
+            if client_menu_is_open(page, timeout=1500):
+                return selector
+        except Exception:
+            continue
+    try:
+        result = page.evaluate(JS_OPEN_CLIENT_DROPDOWN, current_name or "")
+        if result and result.get("ok") and client_menu_is_open(page, timeout=1500):
+            return f"js:{result.get('text') or result.get('score')}"
+    except Exception as e:
+        debug_event("client_dropdown_js_open_failed", error=str(e), url=page.url)
+    return None
+
+
 def click_client_option(page: Page, client_name: str) -> None:
     escaped_name = re.escape(client_name)
     search_selectors = [
@@ -839,28 +940,40 @@ def click_client_option(page: Page, client_name: str) -> None:
         page.keyboard.type(client_name, delay=20)
     time.sleep(1)
 
-    menu_locator = page.locator(
-        '[role="listbox"], .v-menu--active, .q-menu, .q-menu--square, .multiselect__content-wrapper'
-    )
+    # The client picker is an autocomplete. Typing filters its options, but the
+    # application does not change clients until the focused option is committed.
+    # Press Enter explicitly before falling back to locating/clicking the result.
+    try:
+        if search_box:
+            search_box.press("Enter", timeout=3000)
+        else:
+            page.keyboard.press("Enter")
+        page.wait_for_timeout(750)
+        if not client_menu_is_open(page, timeout=500):
+            return
+    except Exception as e:
+        debug_event(
+            "client_selection_enter_failed",
+            client_name=client_name,
+            error=str(e),
+            url=page.url,
+        )
+
+    menu_locator = page.locator(CLIENT_MENU_SELECTOR)
     option_locators = [
-        menu_locator.get_by_role("option", name=re.compile(escaped_name, re.I)),
-        menu_locator.get_by_role("listitem").filter(has_text=re.compile(escaped_name, re.I)),
-        menu_locator.locator('[role="option"]').filter(has_text=re.compile(escaped_name, re.I)),
-        menu_locator.locator('[role="listitem"]').filter(has_text=re.compile(escaped_name, re.I)),
-        menu_locator.locator(".q-item, .v-list-item, .multiselect__option").filter(has_text=re.compile(escaped_name, re.I)),
-        menu_locator.get_by_text(client_name, exact=False),
+        menu_locator.get_by_role("option", name=re.compile(f"^{escaped_name}$", re.I)),
+        menu_locator.get_by_role("listitem").filter(has_text=re.compile(f"^{escaped_name}$", re.I)),
+        menu_locator.locator('[role="option"]').filter(has_text=re.compile(f"^{escaped_name}$", re.I)),
+        menu_locator.locator('[role="listitem"]').filter(has_text=re.compile(f"^{escaped_name}$", re.I)),
+        menu_locator.locator(".q-item, .v-list-item, .multiselect__option").filter(
+            has_text=re.compile(f"^{escaped_name}$", re.I)
+        ),
+        menu_locator.get_by_text(client_name, exact=True),
     ]
     last_error = None
     for locator in option_locators:
         try:
             locator.first.click(timeout=10_000)
-            return
-        except Exception as e:
-            last_error = e
-    if search_box:
-        try:
-            page.keyboard.press("Enter")
-            time.sleep(1)
             return
         except Exception as e:
             last_error = e
@@ -870,53 +983,53 @@ def click_client_option(page: Page, client_name: str) -> None:
 def select_client_in_ui(page: Page, client: dict[str, Any]) -> None:
     client_id = client["id"]
     client_name = client.get("clientName", client_id)
-    page.goto(f"{BASE_URL}/#/programs")
-    state = wait_for_pinia_state(page, timeout=30)
-    if state.get("currentClientId") == client_id:
-        return
-    current_name = state.get("currentClientName")
+    state = None
+    last_error = None
+    for attempt in range(1, 4):
+        try:
+            page.keyboard.press("Escape")
+            page.goto(f"{BASE_URL}/#/programs", wait_until="domcontentloaded", timeout=30_000)
+            page.wait_for_timeout(1000)
+            state = wait_for_pinia_state(page, timeout=30)
+            if state.get("currentClientId") == client_id:
+                return
+            opened_by = open_client_dropdown(page, state.get("currentClientName"))
+            if not opened_by:
+                raise RuntimeError("client dropdown did not open")
+            click_client_option(page, client_name)
 
-    open_selectors = []
-    if current_name:
-        open_selectors.extend([
-            f"text={current_name}",
-            f'button:has-text("{current_name}")',
-            f'[role="button"]:has-text("{current_name}")',
-        ])
-    open_selectors.extend([
-        '[role="combobox"]',
-        '[aria-haspopup="listbox"]',
-        ".v-select",
-        ".q-select",
-        ".multiselect",
-        'button:has-text("Client")',
-        '[role="button"]:has-text("Client")',
-        "text=Select Client",
-        "text=Select client",
-    ])
-
-    opened_by = click_first_available(page, open_selectors)
-    if not opened_by:
-        raise RuntimeError("Could not find/open the client dropdown in the UI.")
-    click_client_option(page, client_name)
-
-    deadline = time.time() + 30
-    last_state = None
-    while time.time() < deadline:
-        state = wait_for_pinia_state(page, timeout=5)
-        last_state = state
-        current_id = state.get("currentClientId")
-        current_name = state.get("currentClientName")
-        if current_id == client_id:
-            return
-        if normalize_name(current_name or "") == normalize_name(client_name):
-            page.goto(f"{BASE_URL}/#/programs")
-            return
-        time.sleep(0.5)
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                state = wait_for_pinia_state(page, timeout=5)
+                current_id = state.get("currentClientId")
+                current_name = state.get("currentClientName")
+                if current_id == client_id:
+                    return
+                if normalize_name(current_name or "") == normalize_name(client_name):
+                    page.goto(f"{BASE_URL}/#/programs")
+                    return
+                time.sleep(0.5)
+            raise RuntimeError(
+                f"selection did not update (currentClientId={state.get('currentClientId')}, "
+                f"currentClientName={state.get('currentClientName')})"
+            )
+        except Exception as e:
+            last_error = e
+            debug_event(
+                "client_selection_attempt_failed",
+                attempt=attempt,
+                client_id=client_id,
+                client_name=client_name,
+                error=str(e),
+                url=page.url,
+            )
+            page.wait_for_timeout(1000)
+    screenshot = debug_screenshot(page, "client_selection_failed")
     raise RuntimeError(
-        f"Selected '{client_name}', but currentClientId did not update "
-        f"(currentClientId={last_state.get('currentClientId') if last_state else None}, "
-        f"currentClientName={last_state.get('currentClientName') if last_state else None})."
+        f"Could not select '{client_name}' after 3 verified attempts "
+        f"(currentClientId={state.get('currentClientId') if state else None}, "
+        f"currentClientName={state.get('currentClientName') if state else None}, "
+        f"last_error={last_error}, screenshot={screenshot})."
     )
 
 
@@ -1917,7 +2030,13 @@ def extract_for_client(
         finally:
             try:
                 page.goto(f"{BASE_URL}/#/programs", wait_until="domcontentloaded", timeout=30_000)
-                wait_for_programs_loaded(page, client_id, timeout=15)
+                wait_for_programs_loaded(
+                    page,
+                    client_id,
+                    timeout=5,
+                    require_client_id=False,
+                    quiet=True,
+                )
                 debug_event(
                     "returned_to_programs",
                     client_id=client_id,
