@@ -1114,6 +1114,18 @@ def target_settings_visible(page: Page) -> bool:
         return False
 
 
+def click_target_options(page: Page, card: Any) -> None:
+    """Open a target options menu even inside Quasar virtual scroll containers."""
+    close_modal_without_saving(page)
+    card.scroll_into_view_if_needed(timeout=5000)
+    options = card.locator('[data-e2e="button-target-options"]').first
+    try:
+        options.click(timeout=5000)
+    except Exception:
+        options.evaluate("(button) => button.click()")
+    page.locator(".q-menu:visible").first.wait_for(state="visible", timeout=3000)
+
+
 
 def close_modal_without_saving(page: Page) -> None:
     """Close visible Quasar dialogs and confirm their backdrops are gone."""
@@ -1449,8 +1461,7 @@ def open_top_level_target_settings(page: Page, program_id: str, target_index: in
         has=page.locator('[data-e2e="input-title-target"]')
     )
     card = target_cards.nth(target_index)
-    card.scroll_into_view_if_needed(timeout=5000)
-    card.locator('[data-e2e="button-target-options"]').first.click(timeout=5000)
+    click_target_options(page, card)
     page.wait_for_timeout(250)
     target_settings_item = page.locator('.q-menu:visible [data-e2e="list-item-settings-target"]')
     if target_settings_item.count() < 1:
@@ -1555,8 +1566,7 @@ def sub_targets_from_visible_cards(page: Page, parent_label: str, parent_index: 
 
 
 def click_target_menu_item_from_card(page: Page, card: Any, item_e2e: str, fallback_text: str) -> None:
-    card.scroll_into_view_if_needed(timeout=5000)
-    card.locator('[data-e2e="button-target-options"]').first.click(timeout=5000)
+    click_target_options(page, card)
     item = page.locator(f'.q-menu:visible [data-e2e="{item_e2e}"]')
     try:
         item.first.wait_for(state="visible", timeout=3000)
@@ -1690,7 +1700,11 @@ def scrape_nested_sub_target_menus(
     except Exception:
         pass
     return enriched
-def scrape_visible_target_details(page: Page, program_id: str) -> list[dict[str, Any]]:
+def scrape_visible_target_details(
+    page: Page,
+    program_id: str,
+    displayed_program_type: str = "",
+) -> list[dict[str, Any]]:
     """Open each target row's data panel and scrape its target-specific settings."""
     targets: list[dict[str, Any]] = []
     if not click_tab(page, "Targets"):
@@ -1727,9 +1741,7 @@ def scrape_visible_target_details(page: Page, program_id: str) -> list[dict[str,
         label = row_info.get("label", "")
         try:
             card = target_cards.nth(index)
-            card.scroll_into_view_if_needed(timeout=5000)
-            options = card.locator('[data-e2e="button-target-options"]').first
-            options.click(timeout=5000)
+            click_target_options(page, card)
             page.wait_for_timeout(250)
             visible_menu_items = page.locator(".q-menu:visible .q-item")
             menu_text = []
@@ -1748,28 +1760,41 @@ def scrape_visible_target_details(page: Page, program_id: str) -> list[dict[str,
             if target_settings_item.count() < 1:
                 target_settings_item = page.locator(".q-menu:visible .q-item").filter(has_text="Target Settings")
             if target_settings_item.count() < 1:
+                settings_warning = "Target options menu did not show 'Target Settings'"
                 debug_event(
                     "target_menu_missing_settings",
                     program_id=program_id,
                     target_index=index,
                     target_label=label,
+                    displayed_program_type=displayed_program_type,
                     menu_screenshot=debug_screenshot(page, f"target_{index}_menu_missing_settings", program_id),
                 )
-                raise RuntimeError("Target options menu did not show 'Target Settings'")
-            target_settings_item.last.click(timeout=5000)
-            page.wait_for_timeout(750)
-            if not target_settings_visible(page):
-                # The menu can occasionally only select the chart panel first; click the card once more.
-                card.click(timeout=5000)
+                page.keyboard.press("Escape")
+                snapshot = page.evaluate(JS_SCRAPE_CURRENT_TAB)
+                target_settings = {
+                    "not_available": True,
+                    "warning": settings_warning,
+                }
+            else:
+                settings_warning = ""
+                target_settings_item.last.click(timeout=5000)
                 page.wait_for_timeout(750)
-
-            snapshot = page.evaluate(JS_SCRAPE_CURRENT_TAB)
-            target_settings = wait_for_target_settings_values(page, program_id, index)
-            target_settings["customize_workflow"] = scrape_customize_workflow(page, program_id, index)
+                if not target_settings_visible(page):
+                    # The menu can occasionally only select the chart panel first; click the card once more.
+                    card.click(timeout=5000)
+                    page.wait_for_timeout(750)
+                snapshot = page.evaluate(JS_SCRAPE_CURRENT_TAB)
+                target_settings = wait_for_target_settings_values(page, program_id, index)
+                target_settings["customize_workflow"] = scrape_customize_workflow(page, program_id, index)
             controls = control_value_map(snapshot)
             snapshot["target_label"] = label
             snapshot["target_date"] = row_info.get("date", "")
-            snapshot["target_type"] = clean_ui_text(row_info.get("target_type", ""))
+            row_target_type = clean_ui_text(row_info.get("target_type", ""))
+            program_type_fallback = clean_ui_text(displayed_program_type)
+            if program_type_fallback.lower() == "skill acquisition":
+                program_type_fallback = ""
+            snapshot["target_type"] = row_target_type or program_type_fallback
+            snapshot["settings_warning"] = settings_warning
 
             status_chip = card.locator('[data-e2e="dropdown-target-status"]').first
             try:
@@ -1786,7 +1811,15 @@ def scrape_visible_target_details(page: Page, program_id: str) -> list[dict[str,
                 page.mouse.move(0, 0)
             except Exception:
                 status_text = ""
-            snapshot["target_status"] = clean_ui_text(status_text or row_info.get("status", ""))
+            if settings_warning:
+                # On Frequency/Task Analysis cards without Target Settings, a
+                # stale global tooltip can describe the program type instead of
+                # this card's status. The card's status icon is the reliable source.
+                snapshot["target_status"] = clean_target_status(row_info.get("status", ""))
+            else:
+                snapshot["target_status"] = clean_target_status(
+                    status_text or row_info.get("status", "")
+                )
 
             snapshot["target_visible_index"] = index
             snapshot["target_settings_visible"] = target_settings_visible(page)
@@ -1805,9 +1838,7 @@ def scrape_visible_target_details(page: Page, program_id: str) -> list[dict[str,
             )
             try:
                 card = target_cards.nth(index)
-                card.scroll_into_view_if_needed(timeout=5000)
-                options = card.locator('[data-e2e="button-target-options"]').first
-                options.click(timeout=5000)
+                click_target_options(page, card)
 
                 view_data_item = page.locator('.q-menu:visible [data-e2e="list-item-view-target-data"]')
                 try:
@@ -1851,10 +1882,13 @@ def scrape_visible_target_details(page: Page, program_id: str) -> list[dict[str,
             )
         except Exception as e:
             screenshot = debug_screenshot(page, f"target_{index}_scrape_failed", program_id)
+            fallback_type = clean_ui_text(row_info.get("target_type", ""))
+            if not fallback_type and clean_ui_text(displayed_program_type).lower() != "skill acquisition":
+                fallback_type = clean_ui_text(displayed_program_type)
             targets.append({
                 "target_label": label,
                 "target_date": row_info.get("date", ""),
-                "target_type": clean_ui_text(row_info.get("target_type", "")),
+                "target_type": fallback_type,
                 "target_status": clean_ui_text(row_info.get("status", "")),
                 "target_visible_index": index,
                 "error": str(e),
@@ -2104,7 +2138,11 @@ def scrape_program_detail(page: Page, program: dict[str, Any], client_id: str) -
                         target_count=0,
                     )
                 else:
-                    target_details = scrape_visible_target_details(page, program_id)
+                    target_details = scrape_visible_target_details(
+                        page,
+                        program_id,
+                        displayed_program_type,
+                    )
                     details["tabs"][tab_name]["visible_target_details"] = target_details
                     debug_event(
                         "targets_tab_scrape_done",
@@ -2470,6 +2508,8 @@ def normalized_target_json(target: dict[str, Any], include_sub_targets: bool = T
         "hold_date": target.get("hold_date"),
         "settings_visible": target.get("target_settings_visible", target.get("settings_visible", "")),
         "settings": normalized_settings,
+        "error": target.get("error", ""),
+        "settings_warning": target.get("settings_warning", ""),
         "data": {
             "headers": headers,
             "average": average,
@@ -2499,7 +2539,7 @@ def target_json_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         tabs = detail.get("tabs") or {}
         targets_tab = tabs.get("Targets") or {}
         program_id = program.get("id") or ""
-        program_name = program.get("programName") or program.get("name") or ""
+        program_name = str(program.get("programName") or program.get("name") or "").strip()
         instructions = (tabs.get("Instructions") or {}).get("by_audience") or {}
         program_context = {
             "scraped_date": record.get("scraped_date", ""),
