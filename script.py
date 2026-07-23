@@ -347,6 +347,11 @@ JS_SCRAPE_TARGET_SETTINGS = """
     'Prompt level template',
     'Measurement',
     'Mastery Workflow',
+    'Default prompt level template for sub-targets',
+    'Default observation',
+    'Default mastery workflow for sub-targets',
+    'Mastery percentage',
+    'Timer type',
   ];
   const iconWords = new Set([
     'cancel',
@@ -368,7 +373,7 @@ JS_SCRAPE_TARGET_SETTINGS = """
   for (const label of wanted) {
     const labelNode = [...document.querySelectorAll('*')]
       .filter(visible)
-      .find((el) => clean(el.textContent) === label);
+      .find((el) => clean(el.textContent).toLowerCase() === label.toLowerCase());
     if (!labelNode) {
       fields[label] = '';
       continue;
@@ -395,6 +400,11 @@ JS_SCRAPE_TARGET_SETTINGS = """
     prompt_level_template: fields['Prompt level template'] || '',
     measurement: fields.Measurement || '',
     mastery_workflow: fields['Mastery Workflow'] || '',
+    default_prompt_level_template: fields['Default prompt level template for sub-targets'] || '',
+    default_observation: fields['Default observation'] || '',
+    default_mastery_workflow: fields['Default mastery workflow for sub-targets'] || '',
+    mastery_percentage: fields['Mastery percentage'] || '',
+    timer_type: fields['Timer type'] || '',
     heading_found: Boolean(targetSettingsRoot),
     raw_fields: fields,
   };
@@ -640,8 +650,9 @@ JS_SCRAPE_TARGET_DATA_TABLE = """
     return clean(clone.textContent);
   };
   const tables = [...document.querySelectorAll('table')].filter(visible);
-  if (!tables.length) return { headers: [], rows: [], average_row: null, pagination: '' };
+  if (!tables.length) return { headers: [], rows: [], average_row: null, pagination: '', loading: true };
   const table = tables[tables.length - 1];
+  const tableContainer = table.closest('.q-table__container') || table.parentElement;
   const allRows = [...table.querySelectorAll('tr')].filter(visible);
   const headerRow = allRows[0];
   const headers = headerRow
@@ -659,9 +670,16 @@ JS_SCRAPE_TARGET_DATA_TABLE = """
       dataRows.push(cells);
     }
   }
-  const paginationEl = document.querySelector('[class*="q-table__bottom"], [class*="pagination"]');
+  const paginationEl = tableContainer
+    ? tableContainer.querySelector('[class*="q-table__bottom"], [class*="pagination"]')
+    : null;
   const pagination = paginationEl ? clean(paginationEl.textContent) : '';
-  return { headers, rows: dataRows, average_row, pagination };
+  const containerText = clean(tableContainer ? tableContainer.textContent : '');
+  const loadingOverlay = tableContainer
+    ? [...tableContainer.querySelectorAll('.q-inner-loading, [role="progressbar"]')].some(visible)
+    : false;
+  const loading = loadingOverlay || /\\bloading\\b/i.test(containerText) || /\\bloading\\b/i.test(pagination);
+  return { headers, rows: dataRows, average_row, pagination, loading };
 }
 """
 
@@ -940,25 +958,6 @@ def click_client_option(page: Page, client_name: str) -> None:
         page.keyboard.type(client_name, delay=20)
     time.sleep(1)
 
-    # The client picker is an autocomplete. Typing filters its options, but the
-    # application does not change clients until the focused option is committed.
-    # Press Enter explicitly before falling back to locating/clicking the result.
-    try:
-        if search_box:
-            search_box.press("Enter", timeout=3000)
-        else:
-            page.keyboard.press("Enter")
-        page.wait_for_timeout(750)
-        if not client_menu_is_open(page, timeout=500):
-            return
-    except Exception as e:
-        debug_event(
-            "client_selection_enter_failed",
-            client_name=client_name,
-            error=str(e),
-            url=page.url,
-        )
-
     menu_locator = page.locator(CLIENT_MENU_SELECTOR)
     option_locators = [
         menu_locator.get_by_role("option", name=re.compile(f"^{escaped_name}$", re.I)),
@@ -1117,13 +1116,54 @@ def target_settings_visible(page: Page) -> bool:
 
 
 def close_modal_without_saving(page: Page) -> None:
+    """Close visible Quasar dialogs and confirm their backdrops are gone."""
+    for _ in range(3):
+        try:
+            if page.locator(".q-dialog:visible").count() < 1:
+                return
+        except Exception:
+            return
+        try:
+            clicked = page.evaluate(
+                """() => {
+                    const dialogs = [...document.querySelectorAll('.q-dialog')]
+                        .filter((dialog) => {
+                            const rect = dialog.getBoundingClientRect();
+                            const style = getComputedStyle(dialog);
+                            return rect.width > 0 && rect.height > 0
+                                && style.display !== 'none' && style.visibility !== 'hidden';
+                        })
+                        .reverse();
+                    for (const dialog of dialogs) {
+                        const buttons = [...dialog.querySelectorAll('button')];
+                        const closeButton = buttons.find((button) => {
+                            const text = (button.textContent || '').replace(/\\s+/g, ' ').trim();
+                            const aria = (button.getAttribute('aria-label') || '').trim();
+                            const e2e = (button.getAttribute('data-e2e') || '').trim();
+                            return /^(close|cancel)$/i.test(text)
+                                || /^(close|cancel)$/i.test(aria)
+                                || /(close|cancel)/i.test(e2e)
+                                || [...button.querySelectorAll('i.material-icons, .q-icon')]
+                                    .some((icon) => /^(close|cancel)$/i.test((icon.textContent || '').trim()));
+                        });
+                        if (closeButton) {
+                            closeButton.click();
+                            return true;
+                        }
+                    }
+                    return false;
+                }"""
+            )
+            if not clicked:
+                page.keyboard.press("Escape")
+        except Exception:
+            try:
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+        page.wait_for_timeout(300)
     try:
-        page.get_by_role("button", name="Cancel", exact=True).click(timeout=1500)
-        return
-    except Exception:
-        pass
-    try:
-        page.keyboard.press("Escape")
+        page.locator(".q-dialog:visible").first.wait_for(state="hidden", timeout=2000)
     except Exception:
         pass
 
@@ -1192,23 +1232,7 @@ def scrape_customize_workflow(page: Page, program_id: str, target_index: int) ->
             screenshot=debug_screenshot(page, f"target_{target_index}_customize_workflow_failed", program_id),
         )
     finally:
-        try:
-            close_buttons = page.locator(
-                ".q-dialog:visible button:has(i.material-icons:text-is('close')), "
-                ".q-dialog:visible button:has-text('Cancel'), "
-                ".q-dialog:visible button:has-text('CANCEL')"
-            )
-            if close_buttons.count() > 0:
-                close_buttons.first.click(timeout=2000)
-            else:
-                page.keyboard.press("Escape")
-        except Exception:
-            try:
-                page.keyboard.press("Escape")
-                page.wait_for_timeout(150)
-                page.keyboard.press("Escape")
-            except Exception:
-                pass
+        close_modal_without_saving(page)
         try:
             page.wait_for_selector("text=Customize workflow", state="hidden", timeout=2000)
         except Exception:
@@ -1243,16 +1267,55 @@ def wait_for_target_settings_values(page: Page, program_id: str, target_index: i
     )
     return last_settings
 
-def scrape_target_data_panel(page: Page, program_id: str, target_index: int) -> dict[str, Any]:
-    """Scrape the session data table from the 'View target data' panel."""
-    try:
-        result = page.evaluate(JS_SCRAPE_TARGET_DATA_TABLE)
-        if not result.get("headers"):
-            debug_event("target_data_table_empty", program_id=program_id, target_index=target_index, url=page.url)
-        return result
-    except Exception as e:
-        debug_event("target_data_table_error", program_id=program_id, target_index=target_index, error=str(e), url=page.url)
-        return {"error": str(e), "headers": [], "rows": [], "average_row": None, "pagination": ""}
+def scrape_target_data_panel(
+    page: Page,
+    program_id: str,
+    target_index: Any,
+    timeout: int = 20,
+) -> dict[str, Any]:
+    """Wait for and scrape a fully loaded session-data table."""
+    deadline = time.time() + timeout
+    last_result: dict[str, Any] = {}
+    last_error = ""
+    while time.time() < deadline:
+        try:
+            last_result = page.evaluate(JS_SCRAPE_TARGET_DATA_TABLE)
+            loading = bool(last_result.get("loading")) or "loading" in str(
+                last_result.get("pagination", "")
+            ).lower()
+            if last_result.get("headers") and not loading:
+                debug_event(
+                    "target_data_table_ready",
+                    program_id=program_id,
+                    target_index=target_index,
+                    headers=last_result.get("headers"),
+                    row_count=len(last_result.get("rows") or []),
+                    pagination=last_result.get("pagination", ""),
+                )
+                return last_result
+        except Exception as e:
+            last_error = str(e)
+        page.wait_for_timeout(400)
+
+    error = (
+        f"Timed out after {timeout}s waiting for target data table to finish loading"
+        + (f": {last_error}" if last_error else "")
+    )
+    last_result["error"] = error
+    last_result.setdefault("headers", [])
+    last_result.setdefault("rows", [])
+    last_result.setdefault("average_row", None)
+    last_result.setdefault("pagination", "")
+    debug_event(
+        "target_data_table_timeout",
+        program_id=program_id,
+        target_index=target_index,
+        error=error,
+        result=last_result,
+        url=page.url,
+        screenshot=debug_screenshot(page, f"target_{target_index}_data_table_timeout", program_id),
+    )
+    return last_result
     
 def reset_to_targets_tab(page: Page, program_id: str) -> None:
     """Return to a fresh Targets tab list after opening target-specific editors/dialogs."""
@@ -1272,6 +1335,7 @@ def reset_to_targets_tab(page: Page, program_id: str) -> None:
 
 
 UI_ICON_WORDS = (
+    "expand_more",
     "arrow_drop_down",
     "keyboard_arrow_down",
     "assignment",
@@ -1293,6 +1357,11 @@ def clean_ui_text(value: Any) -> str:
     for word in UI_ICON_WORDS:
         text = re.sub(re.escape(word), " ", text, flags=re.IGNORECASE)
     return re.sub(r"\s+", " ", text).strip()
+
+
+def clean_target_status(value: Any) -> str:
+    status = clean_ui_text(value)
+    return {"school": "Acquisition"}.get(status.lower(), status)
 
 
 def cleaned_sub_targets(sub_targets: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1319,58 +1388,11 @@ def reset_to_program_editor(page: Page, program_id: str) -> None:
         wait_for_program_editor_ready(page, {"id": program_id}, timeout=20)
     except Exception as e:
         debug_event("program_editor_reset_error", program_id=program_id, error=str(e), url=page.url)
-def task_analysis_sub_targets_from_snapshot(snapshot: dict[str, Any], parent_index: int) -> list[dict[str, Any]]:
-    """Structure expanded Task Analysis step controls as nested sub-targets."""
-    controls = snapshot.get("controls") or []
-    default_settings = {
-        "prompt_level_template": "",
-        "observation": "",
-        "mastery_workflow": "",
-    }
-    for control in controls:
-        aria = control.get("aria_label") or ""
-        value = control.get("value") or ""
-        if aria == "Default prompt level template for sub-targets":
-            default_settings["prompt_level_template"] = value
-        elif aria == "Default observation":
-            default_settings["observation"] = value
-        elif aria == "Default mastery workflow for sub-targets":
-            default_settings["mastery_workflow"] = value
+NESTED_TARGET_TYPES = {"set of targets", "task analysis", "shaping"}
 
-    parent_label = snapshot.get("target_label") or ""
-    parent_type = snapshot.get("target_type") or ""
-    is_task_analysis = "task analysis" in str(parent_type).lower()
-    sub_targets: list[dict[str, Any]] = []
-    current: dict[str, Any] = {}
-    for control in controls:
-        placeholder = control.get("placeholder") or ""
-        value = control.get("value") or ""
-        if placeholder == "Discriminative Stimulus (SD)":
-            if current:
-                sub_targets.append(current)
-            current = {
-                "parent_target_index": parent_index,
-                "sub_target_index": len(sub_targets),
-                "sd": value,
-                "label": "",
-                "settings": dict(default_settings),
-            }
-        elif placeholder == "Target label..." and value and value != parent_label:
-            if not current:
-                current = {
-                    "parent_target_index": parent_index,
-                    "sub_target_index": len(sub_targets),
-                    "sd": "",
-                    "label": "",
-                    "settings": dict(default_settings),
-                }
-            current["label"] = value
-    if current:
-        sub_targets.append(current)
 
-    if not is_task_analysis and not sub_targets:
-        return []
-    return [item for item in sub_targets if item.get("label") or item.get("sd")]
+def target_type_has_sub_targets(target_type: Any) -> bool:
+    return clean_ui_text(target_type).lower() in NESTED_TARGET_TYPES
 
 
 
@@ -1398,6 +1420,26 @@ def target_card_summary(card: Any) -> dict[str, Any]:
         )
     except Exception as e:
         return {"error": str(e)}
+
+
+def target_card_status(page: Page, card: Any, fallback: Any = "") -> str:
+    """Read a target status from its tooltip because the button text is usually only an icon."""
+    try:
+        status_chip = card.locator('[data-e2e="dropdown-target-status"]').first
+        status_chip.hover(timeout=3000)
+        page.wait_for_timeout(250)
+        status = page.evaluate(
+            """() => {
+                const tip = [...document.querySelectorAll('.q-tooltip')]
+                    .map((item) => (item.textContent || '').trim())
+                    .find((text) => /^status:/i.test(text));
+                return tip ? tip.replace(/^status:\\s*/i, '').trim() : '';
+            }"""
+        )
+        page.mouse.move(0, 0)
+        return clean_ui_text(status or fallback)
+    except Exception:
+        return clean_ui_text(fallback)
 
 
 def open_top_level_target_settings(page: Page, program_id: str, target_index: int) -> None:
@@ -1439,6 +1481,79 @@ def nested_sub_target_cards(page: Page, parent_label: str) -> list[Any]:
     return matches
 
 
+def nested_sub_target_card_by_label(page: Page, parent_label: str, target_label: str) -> Any:
+    """Return the currently rendered nested card with the exact normalized label."""
+    expected = normalize_name(target_label)
+    available: list[str] = []
+    for card in nested_sub_target_cards(page, parent_label):
+        summary = target_card_summary(card)
+        label = clean_ui_text(summary.get("label", ""))
+        if label:
+            available.append(label)
+        if expected and normalize_name(label) == expected:
+            return card
+    raise RuntimeError(
+        f"Could not find nested sub-target {target_label!r}; "
+        f"available labels: {available}"
+    )
+
+
+def sub_targets_from_visible_cards(page: Page, parent_label: str, parent_index: int) -> list[dict[str, Any]]:
+    """Capture the common target fields from every expanded nested target card."""
+    visible_rows = page.evaluate(
+        r"""(parentLabel) => {
+            const clean = (value) => (value || '').replace(/\s+/g, ' ').trim();
+            const visible = (el) => {
+                const rect = el.getBoundingClientRect();
+                const style = getComputedStyle(el);
+                return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+            };
+            return [...document.querySelectorAll('[data-e2e="input-title-target"], input[placeholder="Target label..."]')]
+                .filter(visible)
+                .map((input) => {
+                    const label = input.value || clean(input.textContent);
+                    if (!label || label === parentLabel) return null;
+                    let container = input;
+                    for (let depth = 0; depth < 9 && container; depth += 1, container = container.parentElement) {
+                        const text = clean(container.textContent);
+                        const typeButton = container.querySelector('[data-e2e="dropdown-target-type"]');
+                        const dateMatch = text.match(/\b\d{1,2}\/\d{1,2}\/\d{4}\b/);
+                        if (typeButton && dateMatch) {
+                            const statusButton = container.querySelector('[data-e2e="dropdown-target-status"]');
+                            return {
+                                label,
+                                date: dateMatch[0],
+                                target_type: clean(typeButton.textContent)
+                                    .replace(/target|arrow_drop_down|keyboard_arrow_down/gi, ' ').replace(/\s+/g, ' ').trim(),
+                                status: statusButton ? clean(
+                                    statusButton.getAttribute('aria-label') || statusButton.getAttribute('title') || statusButton.textContent
+                                ).replace(/arrow_drop_down|keyboard_arrow_down/gi, ' ').replace(/\s+/g, ' ').trim() : '',
+                            };
+                        }
+                    }
+                    return {label, date: '', target_type: '', status: ''};
+                })
+                .filter(Boolean);
+        }""",
+        parent_label,
+    )
+    rows_by_label = {normalize_name(row.get("label")): row for row in visible_rows}
+    sub_targets: list[dict[str, Any]] = []
+    for sub_index, card in enumerate(nested_sub_target_cards(page, parent_label)):
+        summary = target_card_summary(card)
+        visible_row = rows_by_label.get(normalize_name(summary.get("label"))) or {}
+        sub_targets.append({
+            "parent_target_index": parent_index,
+            "sub_target_index": sub_index,
+            "target_label": summary.get("label", ""),
+            "target_date": summary.get("date") or visible_row.get("date", ""),
+            "target_type": clean_ui_text(summary.get("target_type") or visible_row.get("target_type", "")),
+            "target_status": clean_target_status(summary.get("status") or visible_row.get("status", "")),
+            "sd": summary.get("sd", ""),
+        })
+    return sub_targets
+
+
 def click_target_menu_item_from_card(page: Page, card: Any, item_e2e: str, fallback_text: str) -> None:
     card.scroll_into_view_if_needed(timeout=5000)
     card.locator('[data-e2e="button-target-options"]').first.click(timeout=5000)
@@ -1451,14 +1566,14 @@ def click_target_menu_item_from_card(page: Page, card: Any, item_e2e: str, fallb
     item.last.click(timeout=5000)
 
 
-def scrape_task_analysis_sub_target_menus(
+def scrape_nested_sub_target_menus(
     page: Page,
     program_id: str,
     parent_index: int,
     parent_label: str,
     sub_targets: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """For Task Analysis rows, scrape each nested step's own Target Settings and View Target Data menus."""
+    """Scrape settings and target data for each expanded nested target."""
     if not sub_targets:
         return sub_targets
 
@@ -1466,6 +1581,9 @@ def scrape_task_analysis_sub_target_menus(
     for sub_index, base_sub_target in enumerate(sub_targets):
         sub_target = dict(base_sub_target)
         sub_ref = f"{parent_index}.{sub_index}"
+        expected_label = clean_ui_text(
+            base_sub_target.get("target_label") or base_sub_target.get("label") or ""
+        )
         try:
             open_top_level_target_settings(page, program_id, parent_index)
             cards = nested_sub_target_cards(page, parent_label)
@@ -1475,13 +1593,18 @@ def scrape_task_analysis_sub_target_menus(
                 parent_index=parent_index,
                 parent_label=parent_label,
                 requested_sub_index=sub_index,
+                requested_sub_label=expected_label,
                 card_count=len(cards),
             )
-            if sub_index >= len(cards):
-                raise RuntimeError(f"Only found {len(cards)} nested sub-target cards")
-
-            card = cards[sub_index]
+            card = nested_sub_target_card_by_label(page, parent_label, expected_label)
             row_info = target_card_summary(card)
+            actual_label = clean_ui_text(row_info.get("label", ""))
+            if normalize_name(actual_label) != normalize_name(expected_label):
+                raise RuntimeError(
+                    f"Nested sub-target identity mismatch: expected {expected_label!r}, "
+                    f"found {actual_label!r}"
+                )
+            row_info["status"] = target_card_status(page, card, row_info.get("status", ""))
             click_target_menu_item_from_card(page, card, "list-item-settings-target", r"target settings")
             page.wait_for_timeout(750)
             snapshot = page.evaluate(JS_SCRAPE_CURRENT_TAB)
@@ -1490,10 +1613,16 @@ def scrape_task_analysis_sub_target_menus(
 
             sub_target.update({
                 "scraped_from_menu": True,
-                "target_label": row_info.get("label") or sub_target.get("label", ""),
-                "target_date": row_info.get("date", ""),
-                "target_type": clean_ui_text(row_info.get("target_type", "")),
-                "target_status": clean_ui_text(row_info.get("status", "")),
+                # Keep the stable label captured before opening any menus. Some
+                # Quasar inputs briefly expose a partial value while re-rendering.
+                "target_label": expected_label,
+                "target_date": row_info.get("date") or sub_target.get("target_date", ""),
+                "target_type": clean_ui_text(
+                    row_info.get("target_type") or sub_target.get("target_type", "")
+                ),
+                "target_status": clean_target_status(
+                    row_info.get("status") or sub_target.get("target_status", "")
+                ),
                 "target_settings_visible": target_settings_visible(page),
                 "target_settings": settings,
                 "controls": snapshot.get("controls") or [],
@@ -1502,17 +1631,24 @@ def scrape_task_analysis_sub_target_menus(
 
             data_result: dict[str, Any] = {}
             try:
+                close_modal_without_saving(page)
                 open_top_level_target_settings(page, program_id, parent_index)
                 cards = nested_sub_target_cards(page, parent_label)
-                if sub_index >= len(cards):
-                    raise RuntimeError(f"Only found {len(cards)} nested sub-target cards before View Target Data")
-                click_target_menu_item_from_card(page, cards[sub_index], "list-item-view-target-data", r"view target data")
+                card = nested_sub_target_card_by_label(page, parent_label, expected_label)
+                data_label = clean_ui_text(target_card_summary(card).get("label", ""))
+                if normalize_name(data_label) != normalize_name(expected_label):
+                    raise RuntimeError(
+                        f"Nested sub-target data identity mismatch: expected {expected_label!r}, "
+                        f"found {data_label!r}"
+                    )
+                click_target_menu_item_from_card(page, card, "list-item-view-target-data", r"view target data")
                 page.wait_for_timeout(500)
                 page.wait_for_selector("table.q-table", state="visible", timeout=5000)
                 data_result = scrape_target_data_panel(page, program_id, sub_ref)
                 close_modal_without_saving(page)
             except Exception as e:
                 data_result = {"error": str(e)}
+                close_modal_without_saving(page)
                 debug_event(
                     "task_analysis_sub_target_data_error",
                     program_id=program_id,
@@ -1529,6 +1665,7 @@ def scrape_task_analysis_sub_target_menus(
                 program_id=program_id,
                 parent_index=parent_index,
                 sub_index=sub_index,
+                expected_sub_target_label=expected_label,
                 sub_target_label=sub_target.get("target_label") or sub_target.get("label"),
                 settings=settings,
                 data_headers=data_result.get("headers"),
@@ -1654,9 +1791,12 @@ def scrape_visible_target_details(page: Page, program_id: str) -> list[dict[str,
             snapshot["target_visible_index"] = index
             snapshot["target_settings_visible"] = target_settings_visible(page)
             snapshot["target_settings"] = target_settings
-            snapshot["sub_targets"] = task_analysis_sub_targets_from_snapshot(snapshot, index)
-            if "task analysis" in str(snapshot.get("target_type", "")).lower():
-                snapshot["sub_targets"] = scrape_task_analysis_sub_target_menus(page, program_id, index, label, snapshot["sub_targets"])
+            snapshot["sub_targets"] = []
+            if target_type_has_sub_targets(snapshot.get("target_type")):
+                snapshot["sub_targets"] = sub_targets_from_visible_cards(page, label, index)
+                snapshot["sub_targets"] = scrape_nested_sub_target_menus(
+                    page, program_id, index, label, snapshot["sub_targets"]
+                )
 
             view_data_result = {}
             reset_to_targets_tab(page, program_id)
@@ -1911,6 +2051,13 @@ def scrape_program_detail(page: Page, program: dict[str, Any], client_id: str) -
     program_id = program["id"]
     program_type = (program.get("type") or "").upper()
     editor_status = open_program_editor(page, program, client_id)
+    try:
+        displayed_program_type = clean_ui_text(
+            page.locator(".text-overline.q-mb-none.q-pb-none.text-grey-5.text-uppercase").first.inner_text(timeout=3000)
+        ).title()
+    except Exception as e:
+        displayed_program_type = ""
+        debug_event("program_display_type_missing", program_id=program_id, error=str(e), url=page.url)
     state_detail = page.evaluate(JS_SCRAPE_CURRENT_PROGRAM_STATE, program_id)
     details: dict[str, Any] = {
         "edit_url": f"{BASE_URL}/#/programs/edit/{program_id}",
@@ -1921,6 +2068,7 @@ def scrape_program_detail(page: Page, program: dict[str, Any], client_id: str) -
         "hirasmus_entity_type": "client_program",
         "hirasmus_parent_id": program.get("parentFolder") or None,
         "hirasmus_template_id": program.get("templateId") or program.get("sourceTemplateId") or None,
+        "program_type": displayed_program_type,
         "scraped_at": dt.datetime.now(dt.timezone.utc).isoformat(),
     }
 
@@ -1988,6 +2136,22 @@ def extract_for_client(
 
     rows: list[dict[str, Any]] = []
     non_folder_programs = [p for p in programs if p.get("type") != "folder"]
+    program_name_filter = setting("HIRASMUS_PROGRAM_NAME", "program-name")
+    if program_name_filter:
+        wanted_program = normalize_name(program_name_filter)
+        non_folder_programs = [
+            p for p in non_folder_programs
+            if normalize_name(p.get("programName") or p.get("name") or "") == wanted_program
+        ]
+        if not non_folder_programs:
+            raise RuntimeError(f"Could not find program {program_name_filter!r} for {client_name}.")
+        debug_event(
+            "program_name_filter_applied",
+            client_id=client_id,
+            client_name=client_name,
+            program_name_filter=program_name_filter,
+            matched_program_ids=[p.get("id") for p in non_folder_programs],
+        )
     print(f"     {len(non_folder_programs)} non-folder programs.")
     debug_event(
         "client_programs_loaded",
@@ -2251,6 +2415,81 @@ def data_table_objects(headers: list[str], rows: list[list[Any]]) -> list[dict[s
     ]
 
 
+def normalized_target_json(target: dict[str, Any], include_sub_targets: bool = True) -> dict[str, Any]:
+    """Map top-level and nested targets to the same public JSON structure."""
+    target = target or {}
+    controls = control_value_map(target)
+    settings = target.get("target_settings") or target.get("settings") or {}
+    data = target.get("target_data") or target.get("data") or {}
+    headers = data.get("headers") or []
+    average_row = data.get("average_row")
+    average = data.get("average")
+    if average is None and average_row and headers:
+        average = {
+            header: average_row[index] if index < len(average_row) else ""
+            for index, header in enumerate(headers)
+        }
+
+    target_type = clean_ui_text(target.get("target_type") or target.get("type", ""))
+    normalized_settings: dict[str, Any] = {
+        "prompt_level_template": settings.get("prompt_level_template", "")
+        or controls.get("Prompt level template", ""),
+        "measurement": settings.get("measurement", "") or controls.get("Measurement", ""),
+        "mastery_workflow": settings.get("mastery_workflow", "")
+        or controls.get("Mastery Workflow", ""),
+        "customize_workflow": settings.get("customize_workflow"),
+    }
+    if target_type_has_sub_targets(target_type):
+        normalized_settings.update({
+            "default_prompt_level_template": settings.get("default_prompt_level_template", "")
+            or controls.get("Default prompt level template for sub-targets", ""),
+            "default_mastery_workflow": settings.get("default_mastery_workflow", "")
+            or controls.get("Default mastery workflow for sub-targets", ""),
+            "mastery_percentage": settings.get("mastery_percentage", "")
+            or controls.get("Mastery percentage", ""),
+            "default_observation": settings.get("default_observation", "")
+            or controls.get("Default observation", ""),
+        })
+    if target_type.lower() == "rate":
+        normalized_settings["timer_type"] = settings.get("timer_type", "") or controls.get("Timer type", "")
+    normalized_settings["raw"] = settings
+
+    date = target.get("target_date") or target.get("date") or target.get("introduction_date") or ""
+    result: dict[str, Any] = {
+        "id": target.get("id", ""),
+        "index": target.get("target_visible_index", target.get("index", target.get("order", ""))),
+        "label": target.get("target_label") or target.get("label")
+        or controls.get("Target label...") or controls.get("Target label") or "",
+        "date": date,
+        "introduction_date": target.get("introduction_date") or date,
+        "type": target_type,
+        "status": clean_target_status(target.get("target_status") or target.get("status", "")),
+        "order": target.get("order", target.get("sub_target_index", "")),
+        "mastery_date": target.get("mastery_date"),
+        "aborted_date": target.get("aborted_date"),
+        "hold_date": target.get("hold_date"),
+        "settings_visible": target.get("target_settings_visible", target.get("settings_visible", "")),
+        "settings": normalized_settings,
+        "data": {
+            "headers": headers,
+            "average": average,
+            "sessions": data.get("sessions") or data_table_objects(headers, data.get("rows") or []),
+            "pagination": data.get("pagination", ""),
+            "error": data.get("error", ""),
+            "not_scraped": data.get("not_scraped", False),
+        },
+    }
+    for index_key in ("parent_target_index", "sub_target_index"):
+        if index_key in target:
+            result[index_key] = target.get(index_key)
+    result["sub_targets"] = (
+        [normalized_target_json(item, include_sub_targets=False) for item in target.get("sub_targets") or []]
+        if include_sub_targets and target_type_has_sub_targets(target_type)
+        else []
+    )
+    return result
+
+
 def target_json_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Return one nested JSON object per target instead of one row per data point."""
     target_objects: list[dict[str, Any]] = []
@@ -2271,7 +2510,7 @@ def target_json_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "program": {
                 "id": program_id,
                 "name": program_name,
-                "type": program.get("type", ""),
+                "type": detail.get("program_type") or program.get("type", ""),
                 "status": program.get("status", ""),
                 "folder_path": record.get("folder_path", ""),
                 "hirasmus_id": detail.get("hirasmus_id", program_id),
@@ -2285,49 +2524,9 @@ def target_json_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         }
 
         for target in targets_tab.get("visible_target_details") or []:
-            target = target or {}
-            controls = control_value_map(target)
-            settings = target.get("target_settings") or {}
-            data = target.get("target_data") or {}
-            headers = data.get("headers") or []
-            average_row = data.get("average_row")
-            average = None
-            if average_row and headers:
-                average = {header: average_row[index] if index < len(average_row) else "" for index, header in enumerate(headers)}
-
-            label = target.get("target_label") or target.get("label") or controls.get("Target label...") or controls.get("Target label") or ""
             target_objects.append({
                 **program_context,
-                "target": {
-                    "id": target.get("id", ""),
-                    "index": target.get("target_visible_index", target.get("order", "")),
-                    "label": label,
-                    "date": target.get("target_date") or target.get("introduction_date") or "",
-                    "introduction_date": target.get("introduction_date") or target.get("target_date") or "",
-                    "type": clean_ui_text(target.get("target_type") or target.get("type", "")),
-                    "status": clean_ui_text(target.get("target_status") or target.get("status", "")),
-                    "order": target.get("order", ""),
-                    "mastery_date": target.get("mastery_date"),
-                    "aborted_date": target.get("aborted_date"),
-                    "hold_date": target.get("hold_date"),
-                    "settings_visible": target.get("target_settings_visible", ""),
-                    "sub_targets": cleaned_sub_targets(target.get("sub_targets") or []),
-                    "settings": {
-                        "prompt_level_template": settings.get("prompt_level_template", "") or controls.get("Prompt level template", ""),
-                        "measurement": settings.get("measurement", "") or controls.get("Measurement", ""),
-                        "mastery_workflow": settings.get("mastery_workflow", "") or controls.get("Mastery Workflow", ""),
-                        "customize_workflow": settings.get("customize_workflow"),
-                        "raw": settings,
-                    },
-                    "data": {
-                        "headers": headers,
-                        "average": average,
-                        "sessions": data_table_objects(headers, data.get("rows") or []),
-                        "pagination": data.get("pagination", ""),
-                        "error": data.get("error", ""),
-                        "not_scraped": data.get("not_scraped", False),
-                    },
-                },
+                "target": normalized_target_json(target),
             })
     return target_objects
 
